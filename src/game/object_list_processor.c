@@ -1,4 +1,5 @@
 #include <PR/ultratypes.h>
+#include <stdio.h>
 
 #include "sm64.h"
 #include "area.h"
@@ -19,6 +20,8 @@
 #include "platform_displacement.h"
 #include "profiler.h"
 #include "spawn_object.h"
+
+#include "pc/enemy_override.h"
 
 
 /**
@@ -453,6 +456,12 @@ void unload_objects_from_area(UNUSED s32 unused, s32 areaIndex) {
  * Spawn objects given a list of SpawnInfos. Called when loading an area.
  */
 void spawn_objects_from_info(UNUSED s32 unused, struct SpawnInfo *spawnInfo) {
+    // --enemy koopa,IDX,...: contador por tipo. Va FUERA del bucle (un area puede
+    // tener varios spawn infos con bhvKoopa) y es local a la llamada, que es una
+    // por carga de area -> la numeracion es estable entre episodios.
+    // Se cuenta por orden de spawn info, incluso si el koopa no se respawnea.
+    s16 koopaIdx = 0;
+
     gObjectLists = gObjectListArray;
     gTimeStopState = 0;
 
@@ -477,6 +486,31 @@ void spawn_objects_from_info(UNUSED s32 unused, struct SpawnInfo *spawnInfo) {
         UNUSED s16 arg16 = (s16)(spawnInfo->behaviorArg & 0xFFFF);
 
         script = segmented_to_virtual(spawnInfo->behaviorScript);
+
+        if (gEnemyOverrideCount > 0 && script == segmented_to_virtual(bhvKoopa)) {
+            s16 slot = koopaIdx++;
+            const struct EnemyOverride *ov = enemy_override_find(EK_KOOPA, slot);
+
+            if (ov != NULL) {
+                f32 newY = ov->y;
+                struct Surface *floor = NULL;
+
+                if (!ov->hasY) {
+                    newY = find_floor(ov->x, 20000.0f, ov->z, &floor) + 1.0f;
+                }
+
+                // startPos es Vec3s y se copia a oPos mas abajo; oHome se deriva
+                // de oPos en bhv_cmd_set_home, asi que sigue al override.
+                if (ov->hasY || floor != NULL) {
+                    spawnInfo->startPos[0] = (s16) ov->x;
+                    spawnInfo->startPos[1] = (s16) newY;
+                    spawnInfo->startPos[2] = (s16) ov->z;
+                } else {
+                    fprintf(stderr, "[enemy] koopa/%d sin suelo en (%.0f, %.0f): no se mueve\n",
+                            (int) slot, (double) ov->x, (double) ov->z);
+                }
+            }
+        }
 
         // If the object was previously killed/collected, don't respawn it
         if ((spawnInfo->behaviorArg & (RESPAWN_INFO_DONT_RESPAWN << 8))
@@ -518,6 +552,19 @@ void spawn_objects_from_info(UNUSED s32 unused, struct SpawnInfo *spawnInfo) {
         }
 
         spawnInfo = spawnInfo->next;
+    }
+
+    // --enemy: avisar de overrides de koopa cuyo indice no existe. Solo si esta
+    // llamada traia algun koopa: spawn_objects_from_info() tambien se llama con
+    // gMarioSpawnInfo (un solo elemento), y ahi el aviso seria un falso positivo.
+    if (koopaIdx > 0) {
+        s32 i;
+        for (i = 0; i < gEnemyOverrideCount; i++) {
+            if (gEnemyOverrides[i].kind == EK_KOOPA && gEnemyOverrides[i].idx >= koopaIdx) {
+                fprintf(stderr, "[enemy] koopa/%d no existe aqui (hay %d): override ignorado\n",
+                        (int) gEnemyOverrides[i].idx, (int) koopaIdx);
+            }
+        }
     }
 }
 

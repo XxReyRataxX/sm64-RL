@@ -37,6 +37,8 @@
 
 #include "spawn_override.h"
 
+#include "enemy_override.h"
+
 #include "compat.h"
 
 #define CONFIG_FILE "sm64config.txt"
@@ -84,6 +86,88 @@ static f32 spawn_clamp_coord(const char *name, f32 v) {
         return -32767.0f;
     }
     return v;
+}
+
+// Las coordenadas de macro objects y de SpawnInfo::startPos son s16
+static f32 enemy_clamp_coord(const char *axis, f32 v) {
+    if (v > 32767.0f) {
+        fprintf(stderr, "[enemy] %s = %f fuera de rango s16, clampado a 32767\n", axis, (double) v);
+        return 32767.0f;
+    }
+    if (v < -32767.0f) {
+        fprintf(stderr, "[enemy] %s = %f fuera de rango s16, clampado a -32767\n", axis, (double) v);
+        return -32767.0f;
+    }
+    return v;
+}
+
+// Parsea un "TYPE,IDX,X,Y,Z" de --enemy y lo anade a gEnemyOverrides.
+// Cualquier error solo avisa por stderr; el arranque continua sin ese override.
+static void enemy_override_parse(const char *spec) {
+    char buf[128];
+    char *fields[5];
+    char *tok;
+    s32 n = 0;
+    s8 kind;
+    s16 idx;
+    struct EnemyOverride *ov;
+
+    if (gEnemyOverrideCount >= ENEMY_OVERRIDE_MAX) {
+        fprintf(stderr, "[enemy] limite de %d overrides alcanzado, se ignora '%s'\n",
+                ENEMY_OVERRIDE_MAX, spec);
+        return;
+    }
+
+    strncpy(buf, spec, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+
+    for (tok = strtok(buf, ","); tok != NULL && n < 5; tok = strtok(NULL, ",")) {
+        fields[n++] = tok;
+    }
+    if (n != 5) {
+        fprintf(stderr, "[enemy] '%s' no tiene el formato TYPE,IDX,X,Y,Z: se ignora\n", spec);
+        return;
+    }
+
+    kind = enemy_override_kind_from_name(fields[0]);
+    if (kind < 0) {
+        fprintf(stderr,
+                "[enemy] tipo desconocido '%s' (validos: goomba, spawner, bobomb, "
+                "bobomb_still, koopa): se ignora\n",
+                fields[0]);
+        return;
+    }
+
+    idx = (s16) atoi(fields[1]);
+    if (idx < 0) {
+        fprintf(stderr, "[enemy] indice negativo en '%s': se ignora\n", spec);
+        return;
+    }
+    if (enemy_override_find(kind, idx) != NULL) {
+        fprintf(stderr, "[enemy] %s/%d ya tenia override, el anterior gana: se ignora '%s'\n",
+                enemy_override_kind_name(kind), (int) idx, spec);
+        return;
+    }
+
+    ov = &gEnemyOverrides[gEnemyOverrideCount];
+    ov->kind = kind;
+    ov->idx = idx;
+    ov->x = enemy_clamp_coord("X", (f32) atof(fields[2]));
+    ov->z = enemy_clamp_coord("Z", (f32) atof(fields[4]));
+
+    // "auto" se compara ANTES de atof: atof("auto") devuelve 0 sin error.
+    if (strcmp(fields[3], "auto") == 0) {
+        ov->hasY = 0;
+        ov->y = 0.0f;
+    } else {
+        ov->hasY = 1;
+        ov->y = enemy_clamp_coord("Y", (f32) atof(fields[3]));
+    }
+
+    gEnemyOverrideCount++;
+    fprintf(stderr, "[enemy] override %s/%d -> (%.0f, %s, %.0f)\n",
+            enemy_override_kind_name(kind), (int) idx, (double) ov->x,
+            ov->hasY ? "explicita" : "auto-floor", (double) ov->z);
 }
 
 // RL state export (--state-shm <name> / --state-sync)
@@ -330,6 +414,8 @@ int main(int argc, char *argv[]) {
             // grados -> unidades de angulo s16 de N64 (65536 por vuelta)
             f32 deg = fmodf((f32) atof(argv[++i]), 360.0f);
             gSpawnYaw = (s16) (s32) (deg * 65536.0f / 360.0f);
+        } else if (strcmp(argv[i], "--enemy") == 0 && i + 1 < argc) {
+            enemy_override_parse(argv[++i]);
         }
     }
 

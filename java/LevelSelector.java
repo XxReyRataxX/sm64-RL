@@ -78,6 +78,7 @@ public class LevelSelector extends Application {
     private ComboBox<String> starCombo;
     private ComboBox<String>          modeCombo;
     private ToggleButton              renderToggle;
+    private CheckBox                  muteMusicCheck;
     private final java.util.List<Process> activeProcesses = new java.util.ArrayList<>();
     private Spinner<Integer> rlSpeedSpinner;
     private Label            loadHint;
@@ -89,13 +90,50 @@ public class LevelSelector extends Application {
     private Canvas           mapCanvas;
     private GridPane         legendBox;
     private Label            spawnHint;
-    private VBox             defaultPanel, fixedPanel, areaPanel, presetPanel;
+    private VBox             defaultPanel, fixedPanel;
     private VBox             fixedRows;
     private final List<SpawnRow> fixedRowList = new ArrayList<>();
     private int              selectedFixedRow = 0;
-    private Spinner<Integer> areaX0, areaZ0, areaX1, areaZ1, seedSpinner;
-    private TextField        areaYField;
-    private CheckBox[]       presetChecks;
+    /** Fila de spawn que se está arrastrando en el plano; -1 = ninguna. */
+    private int              draggingFixedRow = -1;
+    // Enemy-override section (shares the spawn map; see EDIT_* below)
+    private ToggleButton     editMarioBtn, editEnemyBtn;
+    private VBox             enemyPanel, enemyRows;
+    private HBox             enemyTargetBox;
+    private ComboBox<String> enemyInstCombo;
+    private CheckBox         enemyAllCheck;
+    private Label            enemyHint;
+    /**
+     * Overrides por instancia. Clave -1 = conjunto común (--enemy); 0..N-1 = por
+     * instancia (--enemy-set). El LinkedHashMap interno mantiene el orden de creación,
+     * así la lista de la UI no baila cada vez que se arrastra un enemigo.
+     */
+    private final java.util.Map<Integer, java.util.LinkedHashMap<String, GameLauncher.EnemyOverride>>
+            enemyOverrides = new java.util.HashMap<>();
+    /** Marcador seleccionado en el plano, como "bobomb/3"; null = ninguno. */
+    private String  selectedEnemyKey;
+    private boolean draggingEnemy;
+    /**
+     * Quién tiene el foco de edición. Es LA fuente de verdad del enrutado: los
+     * handlers del plano, el dibujado y la visibilidad de paneles preguntan por este
+     * campo y nunca por {@code editEnemyBtn.isSelected()}.
+     *
+     * <p>Antes se leía el ToggleButton directamente y eso era un bug: al pulsar el
+     * botón YA activo el ToggleGroup pasa por un estado intermedio con
+     * {@code selectedToggle == null}, y en esa ventana los dos botones están apagados
+     * — cualquier redibujado disparado por los listeners de estilo de los propios
+     * botones pintaba la capa de Mario estando en modo enemigos.
+     */
+    private EditFocus focus = EditFocus.MARIO;
+    /**
+     * Mientras se repuebla el combo de instancias sus listeners no deben reconstruir
+     * nada: {@code getItems().setAll()} deja la selección en -1 antes del select()
+     * final, y una reconstrucción en ese hueco listaba los overrides de la instancia 0
+     * con el combo mostrando otra cosa.
+     */
+    private boolean refreshingInstances;
+    /** CSS compartido con los diálogos: un Dialog no hereda el stylesheet de la Scene. */
+    private String  cssUri;
     private TextArea         terminal;
     private VBox             terminalPane;
     private Rectangle        windowClip;
@@ -125,9 +163,7 @@ public class LevelSelector extends Application {
 
         Scene scene = new Scene(root, W, BASE_H);
         scene.setFill(Color.TRANSPARENT);
-        scene.getStylesheets().add(
-            "data:text/css;base64," + Base64.getEncoder().encodeToString(buildCSS().getBytes())
-        );
+        scene.getStylesheets().add(cssUri());
 
         stage.setOnCloseRequest(e -> { e.consume(); shutdownAndExit(); });
 
@@ -136,6 +172,16 @@ public class LevelSelector extends Application {
     }
 
     // ── Embedded CSS ───────────────────────────────────────────
+    /** El data-URI se cachea: lo usan la Scene y cada diálogo de edición. */
+    private String cssUri() {
+        if (cssUri == null) {
+            cssUri = "data:text/css;base64,"
+                   + Base64.getEncoder().encodeToString(
+                         buildCSS().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        return cssUri;
+    }
+
     private String buildCSS() {
         return
             ".combo-box { -fx-background-color:" + SURFACE + "; -fx-border-color:" + BORDER + ";" +
@@ -164,7 +210,7 @@ public class LevelSelector extends Application {
             ".spinner .increment-arrow-button:hover .increment-arrow," +
             ".spinner .decrement-arrow-button:hover .decrement-arrow" +
             "  { -fx-background-color:" + ACCENT + "; }\n" +
-            // Spawn section: coord fields, the row scroller and the preset checkboxes.
+            // Spawn section: coord fields, the row scroller and the small checkboxes.
             ".coord { -fx-background-color:" + SURFACE + "; -fx-text-fill:" + TEXT1 + ";" +
             "  -fx-font-family:monospace; -fx-font-size:11px; -fx-padding:2 4 2 4;" +
             "  -fx-border-color:" + BORDER + "; -fx-border-width:1;" +
@@ -190,6 +236,18 @@ public class LevelSelector extends Application {
             "  -fx-border-color:" + BORDER + "; -fx-border-width:1;" +
             "  -fx-background-radius:3; -fx-border-radius:3; }\n" +
             ".spawn-check:selected .mark { -fx-background-color:" + ACCENT + "; }\n" +
+            // Diálogo de edición manual de un enemigo. Un Dialog no hereda el
+            // stylesheet de la Scene, así que se le añade el mismo data-URI a mano
+            // (ver cssUri()) y de ahí que estas reglas vivan en el mismo bloque.
+            ".enemy-dialog,.enemy-dialog .header-panel,.enemy-dialog > .button-bar > .container" +
+            "  { -fx-background-color:" + SURFACE + "; }\n" +
+            ".enemy-dialog .label,.enemy-dialog .header-panel .label" +
+            "  { -fx-text-fill:" + TEXT1 + "; -fx-font-family:monospace; -fx-font-size:11px; }\n" +
+            ".enemy-dialog .button { -fx-background-color:" + SURF_H + "; -fx-text-fill:" + TEXT1 + ";" +
+            "  -fx-font-family:monospace; -fx-font-size:11px;" +
+            "  -fx-border-color:" + BORDER + "; -fx-border-width:1;" +
+            "  -fx-background-radius:4; -fx-border-radius:4; -fx-cursor:hand; }\n" +
+            ".enemy-dialog .button:hover { -fx-text-fill:" + ACCENT2 + "; }\n" +
             ".term { -fx-control-inner-background:" + TERM_BG + "; -fx-text-fill:" + TERM_TEXT + ";" +
             "  -fx-font-family:monospace; -fx-font-size:12px; -fx-background-color:" + TERM_BG + ";" +
             "  -fx-border-color:transparent; -fx-focus-color:transparent; -fx-faint-focus-color:transparent; }\n" +
@@ -335,10 +393,14 @@ public class LevelSelector extends Application {
     // ══════════════════════════════════════════════════════════
     // Spawn section — controls on the left, top-down map on the right
     // ══════════════════════════════════════════════════════════
+    /**
+     * Los dos únicos modos de spawn. Coinciden 1:1 con
+     * {@code choices=['default','fixed']} de {@code --spawn-mode} en
+     * {@code gymnasium_env/runner.py}: ofrecer en la UI un modo que el runner no
+     * conoce acaba en un argparse abortando el lanzamiento.
+     */
     private static final String SP_DEFAULT = "Default del juego";
     private static final String SP_FIXED   = "Punto fijo";
-    private static final String SP_AREA    = "Área aleatoria";
-    private static final String SP_PRESET  = "Presets BoB";
 
     /** Side of the map in pixels. 280 over a ±8000 bbox → 17.5px per 1000 units. */
     private static final double MAP_PX = 280;
@@ -352,21 +414,18 @@ public class LevelSelector extends Application {
     private static final String SPAWN_COL = "#FFD400";
 
     private VBox buildSpawnSection() {
-        Label lbl = label("Spawn", 12, TEXT2, false);
-        lbl.setMinWidth(54);
         spawnModeCombo = new ComboBox<>();
-        spawnModeCombo.getItems().addAll(SP_DEFAULT, SP_FIXED, SP_AREA, SP_PRESET);
+        spawnModeCombo.getItems().addAll(SP_DEFAULT, SP_FIXED);
         spawnModeCombo.getSelectionModel().selectFirst();
-        spawnModeCombo.setMaxWidth(Double.MAX_VALUE);
+        spawnModeCombo.setPrefWidth(176);
+        spawnModeCombo.setMaxWidth(176);
         spawnModeCombo.setAccessibleText("Cómo se decide dónde aparece Mario en cada instancia");
-        HBox.setHgrow(spawnModeCombo, Priority.ALWAYS);
-        HBox modeRow = new HBox(12, lbl, spawnModeCombo);
-        modeRow.setAlignment(Pos.CENTER_LEFT);
 
         mapCanvas = new Canvas(MAP_PX, MAP_PX);
         mapCanvas.setAccessibleText("Plano superior de Bob-omb Battlefield con enemigos y puntos de aparición");
         mapCanvas.setOnMousePressed(this::onMapPressed);
         mapCanvas.setOnMouseDragged(this::onMapDragged);
+        mapCanvas.setOnMouseReleased(e -> endMapDrag());
         StackPane mapFrame = new StackPane(mapCanvas);
         mapFrame.setStyle("-fx-border-color:" + BORDER + "; -fx-border-width:1;");
         mapFrame.setMinSize(MAP_PX + 2, MAP_PX + 2);
@@ -374,12 +433,18 @@ public class LevelSelector extends Application {
 
         defaultPanel = buildDefaultPanel();
         fixedPanel   = buildFixedPanel();
-        areaPanel    = buildAreaPanel();
-        presetPanel  = buildPresetPanel();
+        enemyPanel   = buildEnemyPanel();
         // StackPane + managed(false) on the hidden panels: the section's height follows
         // the visible panel only, instead of always reserving room for the tallest.
-        StackPane panels = new StackPane(defaultPanel, fixedPanel, areaPanel, presetPanel);
+        StackPane panels = new StackPane(defaultPanel, fixedPanel, enemyPanel);
         panels.setAlignment(Pos.TOP_LEFT);
+
+        // Lo último que se construye: su constructor registra listeners que llaman a
+        // applyEditFocus()/rebuildEnemyRows(), y esos necesitan el canvas y los tres
+        // paneles ya en pie. Cuando esta fila se montaba primero, los listeners se
+        // disparaban contra campos todavía null y sobrevivían solo por los guardas
+        // "if (x == null) return" repartidos por la clase.
+        HBox modeRow = buildEditModeRow();
 
         legendBox = new GridPane();
         legendBox.setHgap(6);
@@ -396,15 +461,271 @@ public class LevelSelector extends Application {
         spawnHint = label("", 11, TEXT2, false);
 
         spawnModeCombo.getSelectionModel().selectedItemProperty()
-            .addListener((obs, o, n) -> applySpawnMode());
+            .addListener((obs, o, n) -> applyEditFocus());
         // The act decides which enemies exist (king bob-omb act 1, KtQ act 2, …)
         starCombo.getSelectionModel().selectedIndexProperty()
-            .addListener((obs, o, n) -> redrawMap());
+            .addListener((obs, o, n) -> onActChanged());
 
         VBox box = new VBox(8, modeRow, content, spawnHint);
         box.setStyle("-fx-background-color:transparent;");
-        applySpawnMode();
+        applyEditFocus();
         return box;
+    }
+
+    /**
+     * Cambio de estrella = cambio de acto = otra lista de enemigos.
+     *
+     * <p>Se podan los overrides que ya no tienen marcador: el koopa solo existe en los
+     * actos ≥ 2 y un {@code koopa/0} creado en el acto 2 seguía en el mapa al volver al
+     * 1, listado en la tabla pero invisible e inseleccionable en el plano (su
+     * {@code markerByKey} devolvía null) y, lo peor, se seguía emitiendo como
+     * {@code --enemy koopa,0,…} al lanzar un acto donde ese objeto no se spawnea.
+     */
+    private void onActChanged() {
+        pruneOverridesToAct();
+        selectedEnemyKey = null;
+        draggingEnemy = false;
+        rebuildEnemyRows();
+    }
+
+    /**
+     * Tira los conjuntos que se han quedado sin overrides ("limpiar todos", borrar la
+     * última fila, o el podado por acto). Así el keySet de {@code enemyOverrides}
+     * significa exactamente "instancias con algún override" y no hay que acordarse de
+     * filtrar los vacíos en cada sitio que lo recorre.
+     */
+    private void purgeEmptyOverrideSets() {
+        enemyOverrides.values().removeIf(java.util.Map::isEmpty);
+    }
+
+    /** Quita de TODAS las instancias los overrides sin marcador en el acto actual. */
+    private void pruneOverridesToAct() {
+        java.util.Set<String> valid = new java.util.HashSet<>();
+        for (BobMap.Marker m : currentMarkers()) {
+            if (m.movable()) valid.add(m.ovKey());
+        }
+        for (java.util.LinkedHashMap<String, GameLauncher.EnemyOverride> ovs
+                 : enemyOverrides.values()) {
+            ovs.keySet().retainAll(valid);
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════
+    // Enemy overrides — same canvas, second edit mode
+    // ══════════════════════════════════════════════════════════
+    /**
+     * El plano es UNO. Dos canvas (uno para Mario, otro para enemigos) obligarían a
+     * duplicar el dibujo de rejilla/enemigos y a 280px más de alto en una ventana que
+     * ya va justa, así que en su lugar hay un conmutador de "qué estoy editando": el
+     * click y el arrastre sobre el plano se enrutan según {@link #editingEnemies()}.
+     */
+    private static final String EDIT_MARIO = "Mario";
+    private static final String EDIT_ENEMY = "Enemigos";
+
+    /** Quién recibe los clicks y arrastres del plano. Ver {@link #focus}. */
+    private enum EditFocus { MARIO, ENEMY }
+
+    /** Tope duro del binario: ENEMY_OVERRIDE_MAX en src/pc/enemy_override.h. */
+    private static final int ENEMY_MAX = 32;
+
+    /** Colores de la capa de enemigos (datos, no cromo). */
+    private static final String ENEMY_SEL_COL   = "#FFD400";
+    private static final String ENEMY_GHOST_COL = "#5A6B5E";
+
+    private HBox buildEditModeRow() {
+        Label lbl = label("Editar", 12, TEXT2, false);
+        lbl.setMinWidth(54);
+
+        ToggleGroup grp = new ToggleGroup();
+        editMarioBtn = editToggle(EDIT_MARIO, grp);
+        editEnemyBtn = editToggle(EDIT_ENEMY, grp);
+        editMarioBtn.setSelected(true);
+        // Consume el click en el botón ya activo: sin esto el ToggleGroup permite
+        // deseleccionar y quedarían los dos apagados (y ningún panel visible).
+        grp.selectedToggleProperty().addListener((o, was, is) -> {
+            if (is == null) { grp.selectToggle(was); return; }
+            setFocus(is == editEnemyBtn ? EditFocus.ENEMY : EditFocus.MARIO);
+        });
+
+        Region spacer = new Region();
+        HBox.setHgrow(spacer, Priority.ALWAYS);
+
+        HBox row = new HBox(8, lbl, editMarioBtn, editEnemyBtn, spacer,
+                            spawnModeCombo, buildEnemyTargetBox());
+        row.setAlignment(Pos.CENTER_LEFT);
+        return row;
+    }
+
+    /** Selector de instancia + "todas": comparten sitio con el combo de spawn mode. */
+    private HBox buildEnemyTargetBox() {
+        enemyInstCombo = new ComboBox<>();
+        enemyInstCombo.setPrefWidth(84);
+        enemyInstCombo.setMaxWidth(84);
+        enemyInstCombo.setAccessibleText("Instancia cuyos enemigos se están editando");
+        enemyInstCombo.getSelectionModel().selectedIndexProperty()
+            .addListener((o, a, b) -> onEnemyTargetChanged());
+
+        enemyAllCheck = new CheckBox("todas");
+        enemyAllCheck.getStyleClass().add("spawn-check");
+        enemyAllCheck.setAccessibleText(
+            "Aplicar los overrides a todas las instancias en vez de a una sola");
+        enemyAllCheck.selectedProperty().addListener((o, a, b) -> {
+            enemyInstCombo.setDisable(b);
+            onEnemyTargetChanged();
+        });
+
+        HBox box = new HBox(6, enemyInstCombo, enemyAllCheck);
+        box.setAlignment(Pos.CENTER_LEFT);
+        box.setVisible(false);
+        box.setManaged(false);
+        enemyTargetBox = box;
+        refreshEnemyInstances();
+        return box;
+    }
+
+    private ToggleButton editToggle(String text, ToggleGroup grp) {
+        ToggleButton b = new ToggleButton(text);
+        b.setToggleGroup(grp);
+        b.setStyle(editToggleStyle(false));
+        b.setFocusTraversable(false);
+        b.selectedProperty().addListener((o, a, on) -> b.setStyle(editToggleStyle(on)));
+        return b;
+    }
+
+    private String editToggleStyle(boolean on) {
+        return "-fx-background-color:" + (on ? SURF_H : SURFACE) + ";" +
+               "-fx-text-fill:" + (on ? ACCENT2 : TEXT2) + ";" +
+               "-fx-font-family:monospace; -fx-font-size:11px;" +
+               "-fx-border-color:" + (on ? ACCENT : BORDER) + "; -fx-border-width:1;" +
+               "-fx-background-radius:5; -fx-border-radius:5;" +
+               "-fx-cursor:hand; -fx-padding:3 9 3 9;" +
+               "-fx-focus-color:transparent; -fx-faint-focus-color:transparent;";
+    }
+
+    private boolean editingEnemies() {
+        return focus == EditFocus.ENEMY;
+    }
+
+    /**
+     * Único punto de cambio de foco. Corta cualquier arrastre en curso antes de
+     * conmutar: si no, un arrastre empezado en una capa seguía vivo en la otra y el
+     * siguiente {@code MOUSE_DRAGGED} movía el objeto equivocado (el enemigo
+     * seleccionado mientras la UI ya decía "Mario", y viceversa).
+     */
+    private void setFocus(EditFocus f) {
+        if (focus == f) return;
+        endMapDrag();
+        focus = f;
+        applyEditFocus();
+    }
+
+    /** Fin de arrastre, venga del ratón o de un cambio de foco/modo. */
+    private void endMapDrag() {
+        draggingEnemy    = false;
+        draggedEnemyKey  = null;
+        draggingFixedRow = -1;
+    }
+
+    /**
+     * Repuebla el combo de instancias cuando cambia el spinner de lanzamientos.
+     *
+     * <p>El flag {@code refreshingInstances} silencia el listener del combo durante el
+     * recambio: {@code setAll()} deja la selección en -1 y el listener reconstruía
+     * entonces la tabla con {@code activeEnemyKey() == 0}, de modo que al bajar el
+     * número de instancias se veía un parpadeo con los overrides de otra instancia.
+     */
+    private void refreshEnemyInstances() {
+        if (enemyInstCombo == null) return;
+        int n = instanceCount();
+        int keep = enemyInstCombo.getSelectionModel().getSelectedIndex();
+        refreshingInstances = true;
+        try {
+            enemyInstCombo.getItems().setAll(instanceLabels(n));
+            enemyInstCombo.getSelectionModel().select(Math.max(0, Math.min(keep, n - 1)));
+        } finally {
+            refreshingInstances = false;
+        }
+    }
+
+    /** Cambio de instancia / de "todas": otro conjunto de overrides en pantalla. */
+    private void onEnemyTargetChanged() {
+        if (refreshingInstances) return;
+        endMapDrag();
+        selectedEnemyKey = null;
+        rebuildEnemyRows();
+    }
+
+    private static List<String> instanceLabels(int n) {
+        List<String> out = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) out.add("inst " + i);
+        return out;
+    }
+
+    /** Clave del mapa que se está editando: -1 con "todas" marcado. */
+    private int activeEnemyKey() {
+        if (enemyAllCheck != null && enemyAllCheck.isSelected()) return -1;
+        if (enemyInstCombo == null) return 0;
+        return Math.max(0, enemyInstCombo.getSelectionModel().getSelectedIndex());
+    }
+
+    /**
+     * Overrides del conjunto activo, en SOLO LECTURA.
+     *
+     * <p>Se separa de {@link #mutableOverrides()} a propósito: con un
+     * {@code computeIfAbsent} para todo, cada redibujado en modo Mario (updateEnemyHint
+     * se llama desde redrawMap) insertaba un mapa vacío para la instancia activa, así
+     * que el keySet de {@code enemyOverrides} dejaba de significar "instancias con
+     * overrides" y no se podía razonar sobre él.
+     */
+    private java.util.Map<String, GameLauncher.EnemyOverride> activeOverrides() {
+        java.util.LinkedHashMap<String, GameLauncher.EnemyOverride> m =
+            enemyOverrides.get(activeEnemyKey());
+        return m == null ? java.util.Map.of() : m;
+    }
+
+    /** Igual que {@link #activeOverrides()} pero creando el conjunto: solo al escribir. */
+    private java.util.LinkedHashMap<String, GameLauncher.EnemyOverride> mutableOverrides() {
+        return enemyOverrides.computeIfAbsent(activeEnemyKey(),
+                                              k -> new java.util.LinkedHashMap<>());
+    }
+
+    private VBox buildEnemyPanel() {
+        Label head = label("Overrides de posición (--enemy)", 11, TEXT2, false);
+        HBox cols = new HBox(4, colHeader("objeto", 80), colHeader("X", 52),
+                                colHeader("Z", 52), colHeader("Y", 44));
+
+        enemyRows = new VBox(3);
+        enemyRows.setStyle("-fx-background-color:transparent;");
+        ScrollPane sp = new ScrollPane(enemyRows);
+        sp.getStyleClass().add("spawn-scroll");
+        sp.setFitToWidth(true);
+        sp.setPrefViewportHeight(104);
+        sp.setMaxHeight(104);
+        sp.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        sp.setFocusTraversable(false);
+
+        Button clear = miniButton("limpiar todos");
+        clear.setOnAction(e -> {
+            mutableOverrides().clear();
+            endMapDrag();
+            selectedEnemyKey = null;
+            rebuildEnemyRows();
+        });
+        Button reset = miniButton("quitar sel.");
+        reset.setOnAction(e -> {
+            if (selectedEnemyKey != null) mutableOverrides().remove(selectedEnemyKey);
+            endMapDrag();
+            selectedEnemyKey = null;
+            rebuildEnemyRows();
+        });
+
+        enemyHint = label("", 10, TEXT2, false);
+        Label tip = label("Click = selecciona · arrastra = mueve · doble click = X/Y/Z",
+                          10, TEXT2, false);
+
+        VBox v = new VBox(5, head, cols, sp, new HBox(6, clear, reset), enemyHint, tip);
+        v.setStyle("-fx-background-color:transparent;");
+        return v;
     }
 
     private String spawnModeName() {
@@ -413,18 +734,185 @@ public class LevelSelector extends Application {
         return v == null ? SP_DEFAULT : v;
     }
 
-    private void applySpawnMode() {
+    /**
+     * Un solo sitio decide qué panel se ve: {@link #focus} manda, y dentro del modo
+     * Mario manda el combo de spawn. Los paneles ocultos van con managed(false) para
+     * que la sección mida lo que mide el visible.
+     *
+     * <p>Se llama también al cambiar de modo de spawn (no solo de foco) porque el
+     * cambio de modo invalida un arrastre a medias igual que el cambio de foco.
+     */
+    private void applyEditFocus() {
         String m = spawnModeName();
-        showPanel(defaultPanel, SP_DEFAULT.equals(m));
-        showPanel(fixedPanel,   SP_FIXED.equals(m));
-        showPanel(areaPanel,    SP_AREA.equals(m));
-        showPanel(presetPanel,  SP_PRESET.equals(m));
+        boolean enemies = editingEnemies();
+        endMapDrag();
+        showPanel(defaultPanel, !enemies && SP_DEFAULT.equals(m));
+        showPanel(fixedPanel,   !enemies && SP_FIXED.equals(m));
+        showPanel(enemyPanel,   enemies);
+
+        if (spawnModeCombo != null) {
+            spawnModeCombo.setVisible(!enemies);
+            spawnModeCombo.setManaged(!enemies);
+        }
+        if (enemyTargetBox != null) {
+            enemyTargetBox.setVisible(enemies);
+            enemyTargetBox.setManaged(enemies);
+        }
+
         // Entering "punto fijo" with an empty table would show a map with no spawn at
         // all; seed it with the level's own warp so there is always something to drag.
-        if (SP_FIXED.equals(m) && fixedRowList.isEmpty()) {
+        if (!enemies && SP_FIXED.equals(m) && fixedRowList.isEmpty()) {
             addFixedRow(BobMap.WARP_X, BobMap.WARP_Z, BobMap.WARP_YAW);
         }
+        // La selección de enemigo no se arrastra al modo Mario: su aro amarillo es del
+        // mismo color que los discos de spawn y, sobre el plano de Mario, parecía un
+        // punto de aparición más.
+        if (!enemies) selectedEnemyKey = null;
+        rebuildEnemyRows();
+    }
+
+    /**
+     * Reconstruye la lista de overrides de la instancia activa y redibuja.
+     *
+     * <p>Se regenera entera en cada cambio en vez de parchear filas: son ≤32 filas de
+     * cuatro controles y el estado de verdad vive en el mapa, no en los TextField, así
+     * que reconstruir elimina de golpe la clase de bugs "la fila dice X y el mapa Y".
+     */
+    private void rebuildEnemyRows() {
+        purgeEmptyOverrideSets();
+        if (enemyRows == null) { redrawMap(); return; }
+        enemyRows.getChildren().clear();
+        enemyRowUi.clear();
+
+        java.util.Map<String, GameLauncher.EnemyOverride> ovs = activeOverrides();
+        // La clave seleccionada tiene que seguir existiendo en el conjunto que se acaba
+        // de pintar: al cambiar de instancia, de acto o tras un "limpiar", se quedaba
+        // apuntando a una fila que ya no está y el aro del plano no se podía quitar
+        // (selectEnemy(null) salía por el early-return al comparar claves iguales).
+        if (selectedEnemyKey != null && !ovs.containsKey(selectedEnemyKey)
+                && markerByKey(selectedEnemyKey) == null) {
+            selectedEnemyKey = null;
+        }
+        for (java.util.Map.Entry<String, GameLauncher.EnemyOverride> en : ovs.entrySet()) {
+            enemyRows.getChildren().add(enemyRow(en.getKey(), en.getValue()));
+        }
+        if (ovs.isEmpty()) {
+            enemyRows.getChildren().add(
+                label("sin overrides: arrastra un enemigo", 10, TEXT2, false));
+        }
         redrawMap();
+    }
+
+    /** Controles de una fila, para poder refrescarla sin reconstruir la lista. */
+    private record EnemyRowUi(Label name, TextField x, TextField z, TextField y) {}
+
+    private final java.util.Map<String, EnemyRowUi> enemyRowUi = new java.util.HashMap<>();
+    /** Mientras se vuelcan valores a los campos, sus listeners no deben re-escribir. */
+    private boolean syncingRows;
+
+    private HBox enemyRow(String key, GameLauncher.EnemyOverride ov) {
+        // El color sale de selectedEnemyKey y no de TEXT1 fijo: selectEnemy() ignora un
+        // cambio a la misma clave, así que una fila recién creada para el enemigo YA
+        // seleccionado (el caso normal al arrastrar uno nuevo) se quedaba sin resaltar.
+        Label name = label(key, 10, key.equals(selectedEnemyKey) ? ENEMY_SEL_COL : TEXT1, false);
+        name.setMinWidth(80);
+        name.setMaxWidth(80);
+
+        TextField fx = coordField(ov.x(), 52);
+        TextField fz = coordField(ov.z(), 52);
+        TextField fy = coordField(0, 44);
+        fy.setText(ov.y() == null ? "" : fmtCoord(ov.y()));
+        fy.setPromptText("auto");
+
+        // Se escribe al mapa en cada tecla (igual que las filas de spawn): parseD y
+        // parseY toleran el texto a medio escribir, así que no hace falta commit.
+        for (TextField f : new TextField[] { fx, fz, fy }) {
+            f.textProperty().addListener((o, a, b) -> patchOverride(key, fx, fy, fz));
+            f.focusedProperty().addListener((o, was, is) -> {
+                if (is) selectEnemy(key);
+            });
+        }
+
+        Button del = miniButton("×");
+        del.setOnAction(e -> {
+            mutableOverrides().remove(key);
+            if (key.equals(selectedEnemyKey)) selectedEnemyKey = null;
+            endMapDrag();
+            rebuildEnemyRows();
+        });
+
+        HBox row = new HBox(4, name, fx, fz, fy, del);
+        row.setAlignment(Pos.CENTER_LEFT);
+        // selectEnemy y NO rebuildEnemyRows: reconstruir la lista destruiría el
+        // TextField sobre el que se acaba de hacer click y el foco se perdería.
+        row.setOnMousePressed(e -> selectEnemy(key));
+        enemyRowUi.put(key, new EnemyRowUi(name, fx, fz, fy));
+        return row;
+    }
+
+    /**
+     * Cambia la selección marcando solo el nombre de la fila; no toca el árbol.
+     *
+     * <p>Sin early-return cuando la clave no cambia: tras un {@link #rebuildEnemyRows()}
+     * los Label son objetos nuevos y hay que volver a aplicarles el color, que es
+     * justo lo que el atajo "misma clave → no hago nada" se saltaba.
+     */
+    private void selectEnemy(String key) {
+        selectedEnemyKey = key;
+        for (java.util.Map.Entry<String, EnemyRowUi> en : enemyRowUi.entrySet()) {
+            boolean on = en.getKey().equals(key);
+            en.getValue().name().setStyle(
+                labelStyle(10, on ? ENEMY_SEL_COL : TEXT1, false));
+        }
+        redrawMap();
+    }
+
+    /**
+     * Vuelca los tres campos de una fila al mapa sin reconstruir la lista.
+     *
+     * <p>El guarda {@code enemyRowUi} no es cosmético: los TextField de una fila ya
+     * destruida siguen vivos mientras su lambda exista, y si la fila pertenecía a otra
+     * instancia (o a otro acto) un evento rezagado escribiría el override en el
+     * conjunto que ahora está activo. Solo se acepta la escritura si la fila que la
+     * manda es la que está en pantalla.
+     */
+    private void patchOverride(String key, TextField fx, TextField fy, TextField fz) {
+        if (syncingRows) return;
+        EnemyRowUi live = enemyRowUi.get(key);
+        if (live == null || live.x() != fx) return;
+        GameLauncher.EnemyOverride old = activeOverrides().get(key);
+        if (old == null) return;
+        mutableOverrides().put(key, new GameLauncher.EnemyOverride(
+            old.type(), old.idx(),
+            clampWorld(parseD(fx, old.x())),
+            parseY(fy),
+            clampWorld(parseD(fz, old.z()))));
+        redrawMap();
+    }
+
+    /** Refresca los campos X/Z de una fila tras arrastrar en el plano. */
+    private void syncEnemyRow(String key, double x, double z) {
+        EnemyRowUi ui = enemyRowUi.get(key);
+        if (ui == null) return;
+        syncingRows = true;
+        try {
+            ui.x().setText(fmtCoord(x));
+            ui.z().setText(fmtCoord(z));
+        } finally {
+            syncingRows = false;
+        }
+    }
+
+    /** Campo Y: vacío (o basura) = auto-floor, que es lo que el C espera por defecto. */
+    private static Double parseY(TextField f) {
+        if (f == null) return null;
+        String t = f.getText() == null ? "" : f.getText().trim();
+        if (t.isEmpty() || t.equalsIgnoreCase("auto")) return null;
+        try {
+            return Double.valueOf(t);
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private static void showPanel(VBox p, boolean on) {
@@ -475,7 +963,8 @@ public class LevelSelector extends Application {
         Button del = miniButton("− fila");
         del.setOnAction(e -> {
             if (fixedRowList.size() <= 1) return;   // never leave the table empty
-            int i = Math.min(selectedFixedRow, fixedRowList.size() - 1);
+            int i = activeFixedRow();
+            endMapDrag();
             fixedRows.getChildren().remove(fixedRowList.remove(i).node());
             renumberFixedRows();
             selectFixedRow(Math.min(i, fixedRowList.size() - 1));
@@ -491,7 +980,7 @@ public class LevelSelector extends Application {
             redrawMap();
         });
 
-        Label tip = label("Click en el plano → fija X/Z de la fila activa", 10, TEXT2, false);
+        Label tip = label("Click/arrastra en el plano → X/Z de la fila activa", 10, TEXT2, false);
 
         VBox v = new VBox(5, head, cols, sp, new HBox(6, add, del, fill), tip);
         v.setStyle("-fx-background-color:transparent;");
@@ -529,6 +1018,19 @@ public class LevelSelector extends Application {
         }
     }
 
+    /**
+     * Índice de fila activa SIEMPRE válido.
+     *
+     * <p>{@code selectedFixedRow} se podía quedar apuntando fuera del rango (quitar
+     * filas, o un indexOf() -1 desde el listener de foco de una fila ya borrada), y
+     * cada sitio que lo usaba repetía su propio {@code Math.min(...)}. Clamparlo aquí
+     * deja un único sitio donde puede fallar.
+     */
+    private int activeFixedRow() {
+        if (fixedRowList.isEmpty()) return -1;
+        return Math.max(0, Math.min(selectedFixedRow, fixedRowList.size() - 1));
+    }
+
     /** The active row is the one a canvas click writes into; marked with the accent. */
     private void selectFixedRow(int i) {
         selectedFixedRow = Math.max(0, i);
@@ -538,67 +1040,6 @@ public class LevelSelector extends Application {
                 "-fx-background-color:" + (on ? SURF_H : "transparent") + ";" +
                 "-fx-background-radius:4; -fx-padding:1 2 1 2;");
         }
-    }
-
-    private VBox buildAreaPanel() {
-        Label head = label("Rectángulo XZ + semilla", 11, TEXT2, false);
-
-        // Defaults = the starting plain of BoB (walkable, has floor everywhere), so a
-        // first run in this mode cannot land every instance in the void.
-        areaX0 = coordSpinner(-6800);
-        areaZ0 = coordSpinner(4000);
-        areaX1 = coordSpinner(-2000);
-        areaZ1 = coordSpinner(6800);
-        seedSpinner = new Spinner<>(
-            new SpinnerValueFactory.IntegerSpinnerValueFactory(0, 999_999, 0, 1));
-        seedSpinner.setEditable(true);
-        seedSpinner.setPrefWidth(72);
-        seedSpinner.setMaxWidth(72);
-        seedSpinner.setAccessibleText("Semilla del muestreo aleatorio de spawns");
-        seedSpinner.focusedProperty().addListener((o, was, is) -> {
-            if (!is) seedSpinner.increment(0);
-        });
-        seedSpinner.valueProperty().addListener((o, a, b) -> redrawMap());
-
-        areaYField = new TextField("");
-        areaYField.getStyleClass().add("coord");
-        areaYField.setPromptText("auto");
-        areaYField.setPrefWidth(72);
-        areaYField.setMaxWidth(72);
-        areaYField.setAccessibleText("Altura Y fija; vacío = suelo automático");
-
-        GridPane g = new GridPane();
-        g.setHgap(6);
-        g.setVgap(5);
-        g.addRow(0, label("X0", 11, TEXT2, false), areaX0, label("Z0", 11, TEXT2, false), areaZ0);
-        g.addRow(1, label("X1", 11, TEXT2, false), areaX1, label("Z1", 11, TEXT2, false), areaZ1);
-        g.addRow(2, label("Seed", 11, TEXT2, false), seedSpinner,
-                    label("Y", 11, TEXT2, false), areaYField);
-
-        Label tip = label("Arrastra en el plano para dibujar el área", 10, TEXT2, false);
-
-        VBox v = new VBox(5, head, g, tip);
-        v.setStyle("-fx-background-color:transparent;");
-        return v;
-    }
-
-    private VBox buildPresetPanel() {
-        Label head = label("Presets de BoB (round-robin)", 11, TEXT2, false);
-        List<BobMap.Preset> ps = BobMap.PRESETS;
-        presetChecks = new CheckBox[ps.size()];
-        VBox list = new VBox(3);
-        for (int i = 0; i < ps.size(); i++) {
-            BobMap.Preset p = ps.get(i);
-            CheckBox cb = new CheckBox(p.label() + "  (" + (int) p.x() + ", " + (int) p.z() + ")");
-            cb.setSelected(true);
-            cb.getStyleClass().add("spawn-check");
-            cb.selectedProperty().addListener((o, a, b) -> redrawMap());
-            presetChecks[i] = cb;
-            list.getChildren().add(cb);
-        }
-        VBox v = new VBox(5, head, list);
-        v.setStyle("-fx-background-color:transparent;");
-        return v;
     }
 
     // ── Reading the controls ──────────────────────────────────
@@ -622,61 +1063,20 @@ public class LevelSelector extends Application {
         return out;
     }
 
-    /** {x0, z0, x1, z1} straight from the spinners. */
-    private double[] areaValues() {
-        return new double[] {
-            spinnerVal(areaX0, -6800), spinnerVal(areaZ0, 4000),
-            spinnerVal(areaX1, -2000), spinnerVal(areaZ1, 6800)
-        };
-    }
-
-    private static double spinnerVal(Spinner<Integer> s, double fallback) {
-        if (s == null || s.getValue() == null) return fallback;
-        return s.getValue();
-    }
-
-    private long seedValue() {
-        return (long) spinnerVal(seedSpinner, 0);
-    }
-
-    private List<BobMap.Preset> selectedPresets() {
-        List<BobMap.Preset> out = new ArrayList<>();
-        for (int i = 0; i < BobMap.PRESETS.size(); i++) {
-            if (presetChecks == null || presetChecks[i].isSelected()) out.add(BobMap.PRESETS.get(i));
-        }
-        return out;
-    }
-
     /**
      * Where every instance would appear right now: {x, z, yaw} indexed by instance.
-     * Mirrors spawn_args_for() in gymnasium_env/runner.py, including the round-robin
-     * and the per-instance seed derivation — the preview is useless if it drifts.
+     * Mirrors spawn_args_for() in gymnasium_env/runner.py, including the round-robin —
+     * the preview is useless if it drifts.
      */
     private List<double[]> spawnPoints() {
         List<double[]> out = new ArrayList<>();
-        int n = instanceCount();
-        switch (spawnModeName()) {
-            case SP_FIXED -> {
-                List<double[]> rows = fixedValues();
-                if (rows.isEmpty()) return out;
-                for (int i = 0; i < n; i++) out.add(rows.get(i % rows.size()));
-            }
-            case SP_AREA -> {
-                double[] a = areaValues();
-                for (int i = 0; i < n; i++) {
-                    out.add(BobMap.sampleArea(a[0], a[1], a[2], a[3], seedValue(), i));
-                }
-            }
-            case SP_PRESET -> {
-                List<BobMap.Preset> ps = selectedPresets();
-                if (ps.isEmpty()) return out;
-                for (int i = 0; i < n; i++) {
-                    BobMap.Preset p = ps.get(i % ps.size());
-                    out.add(new double[] { p.x(), p.z(), p.yaw() });
-                }
-            }
-            default -> { /* SP_DEFAULT: the game's own warp, nothing to preview */ }
+        if (!SP_FIXED.equals(spawnModeName())) {
+            return out;          // SP_DEFAULT: the game's own warp, nothing to preview
         }
+        List<double[]> rows = fixedValues();
+        if (rows.isEmpty()) return out;
+        int n = instanceCount();
+        for (int i = 0; i < n; i++) out.add(rows.get(i % rows.size()));
         return out;
     }
 
@@ -711,43 +1111,264 @@ public class LevelSelector extends Application {
     }
 
     // ── Canvas input ──────────────────────────────────────────
-    private double dragStartX, dragStartZ;
-
+    /**
+     * Enrutado del plano. El {@code if (editingEnemies())} es lo único que decide de
+     * quién es el evento, y lee {@link #focus}: ni el press ni el drag miran el estado
+     * de los ToggleButton, que es lo que hacía que un arrastre pudiera cruzar de capa.
+     */
     private void onMapPressed(MouseEvent e) {
+        if (editingEnemies()) {
+            draggingFixedRow = -1;      // la capa de Mario no tiene nada abierto
+            onEnemyPressed(e);
+            return;
+        }
+        draggingEnemy = false;          // ni la de enemigos
+        onMarioPressed(e);
+    }
+
+    private void onMapDragged(MouseEvent e) {
+        if (editingEnemies()) {
+            onEnemyDragged(e);
+            return;
+        }
+        onMarioDragged(e);
+    }
+
+    // ── Canvas input: capa de Mario ───────────────────────────
+    /**
+     * Press en modo "punto fijo": si se ha pinchado encima de un disco de spawn se
+     * agarra ESA fila; si no, se mueve la fila activa al punto pulsado.
+     *
+     * <p>Antes se escribía siempre en la fila activa, así que con varios puntos en el
+     * plano pinchar sobre el disco "1" movía el "0" — el mismo "el drag mueve el
+     * objeto equivocado" que ya estaba resuelto en la capa de enemigos.
+     */
+    private void onMarioPressed(MouseEvent e) {
+        if (!SP_FIXED.equals(spawnModeName())) return;
+        if (fixedRowList.isEmpty()) {
+            addFixedRow(clampWorld(worldXAt(e.getX())), clampWorld(worldZAt(e.getY())), 0);
+        }
+        int hit = spawnRowAt(e.getX(), e.getY());
+        if (hit >= 0) selectFixedRow(hit);
+        draggingFixedRow = activeFixedRow();
+        writeFixedRow(draggingFixedRow, e);
+    }
+
+    private void onMarioDragged(MouseEvent e) {
+        if (draggingFixedRow < 0 || !SP_FIXED.equals(spawnModeName())) return;
+        writeFixedRow(draggingFixedRow, e);
+    }
+
+    /** Vuelca la posición del puntero en la fila i. Cada setText ya redibuja. */
+    private void writeFixedRow(int i, MouseEvent e) {
+        if (i < 0 || i >= fixedRowList.size()) return;
+        SpawnRow r = fixedRowList.get(i);
+        r.x().setText(fmtCoord(clampWorld(worldXAt(e.getX()))));
+        r.z().setText(fmtCoord(clampWorld(worldZAt(e.getY()))));
+    }
+
+    /**
+     * Índice de la fila cuyo disco de spawn está bajo el puntero, o -1. El radio de
+     * agarre es el del disco dibujado en {@link #drawSpawns} (7px) + 2 de margen.
+     *
+     * <p>Se recorre al revés porque {@code drawSpawns} agrupa los puntos repetidos en
+     * el primero que encuentra: ir de atrás hacia delante devuelve la fila más
+     * reciente, que es la que el usuario acaba de crear y quiere mover.
+     */
+    private int spawnRowAt(double px, double py) {
+        for (int i = fixedRowList.size() - 1; i >= 0; i--) {
+            double[] v = rowValues(fixedRowList.get(i));
+            double dx = sx(v[0]) - px, dy = sy(v[1]) - py;
+            if (Math.sqrt(dx * dx + dy * dy) <= 9.0) return i;
+        }
+        return -1;
+    }
+
+    // ── Canvas input: capa de enemigos ────────────────────────
+    /**
+     * Marcadores del acto actual. Es la lista que se dibuja y sobre la que se hace
+     * hit-test, así que pedirla una vez por evento/redibujado mantiene plano y
+     * selección hablando de lo mismo.
+     */
+    private List<BobMap.Marker> currentMarkers() {
+        return BobMap.enemiesFor(selectedStarId());
+    }
+
+    private BobMap.Marker markerByKey(String key) {
+        if (key == null) return null;
+        for (BobMap.Marker m : currentMarkers()) {
+            if (m.movable() && m.ovKey().equals(key)) return m;
+        }
+        return null;
+    }
+
+    /** Posición efectiva de un marcador: la del override si lo hay, o la original. */
+    private double[] effectivePos(BobMap.Marker m) {
+        if (m.movable()) {
+            GameLauncher.EnemyOverride ov = activeOverrides().get(m.ovKey());
+            if (ov != null) return new double[] { ov.x(), ov.z() };
+        }
+        return new double[] { m.x(), m.z() };
+    }
+
+    /**
+     * Enemigo arrastrable más cercano al puntero, o null. Radio de agarre = el del
+     * marcador + 3px con un suelo de 7: los goombas son discos de 4px y pedir
+     * precisión de 4px en un plano donde 1px = 28 unidades del mundo es injugable.
+     */
+    private BobMap.Marker enemyAt(double px, double py) {
+        BobMap.Marker best = null;
+        double bestD = Double.MAX_VALUE;
+        for (BobMap.Marker m : currentMarkers()) {
+            if (!m.movable()) continue;
+            double[] p = effectivePos(m);
+            double dx = sx(p[0]) - px, dy = sy(p[1]) - py;
+            double d = Math.sqrt(dx * dx + dy * dy);
+            double grab = Math.max(7.0, m.kind().r + 3.0);
+            if (d <= grab && d < bestD) { bestD = d; best = m; }
+        }
+        return best;
+    }
+
+    private void onEnemyPressed(MouseEvent e) {
+        BobMap.Marker hit = enemyAt(e.getX(), e.getY());
+        if (hit == null) {
+            // Click en vacío = deseleccionar. NO mueve al seleccionado: un fallo de
+            // puntería no debe teleportar al enemigo al otro lado del mapa.
+            endMapDrag();
+            selectEnemy(null);
+            return;
+        }
+        if (e.getClickCount() >= 2) {
+            endMapDrag();
+            selectEnemy(hit.ovKey());
+            // runLater y no showAndWait aquí mismo: selectEnemy() acaba de tocar el
+            // grafo (rebuildLegend) y abrir un bucle de eventos anidado dentro del
+            // handler del press con un layout pendiente es el camino corto al
+            // "showAndWait is not allowed during layout processing".
+            final BobMap.Marker target = hit;
+            Platform.runLater(() -> openEnemyDialog(target));
+            return;
+        }
+        draggedEnemyKey = hit.ovKey();
+        draggingEnemy   = true;
+        selectEnemy(hit.ovKey());
+    }
+
+    /**
+     * Enemigo agarrado en el press. El arrastre NO puede leer
+     * {@code selectedEnemyKey}: un {@link #rebuildEnemyRows()} a media arrastrada crea
+     * TextField nuevos y, si alguno se lleva el foco, su listener cambia la selección —
+     * a partir de ese momento el ratón movía a otro enemigo.
+     */
+    private String draggedEnemyKey;
+
+    private void onEnemyDragged(MouseEvent e) {
+        if (!draggingEnemy || draggedEnemyKey == null) return;
+        BobMap.Marker m = markerByKey(draggedEnemyKey);
+        if (m == null) {        // el acto cambió a media arrastrada
+            endMapDrag();
+            return;
+        }
         double wx = clampWorld(worldXAt(e.getX()));
         double wz = clampWorld(worldZAt(e.getY()));
-        String m = spawnModeName();
-        if (SP_FIXED.equals(m)) {
-            if (fixedRowList.isEmpty()) addFixedRow(wx, wz, 0);
-            int i = Math.min(selectedFixedRow, fixedRowList.size() - 1);
-            SpawnRow r = fixedRowList.get(i);
-            r.x().setText(fmtCoord(wx));
-            r.z().setText(fmtCoord(wz));   // each setText triggers its own redraw
-        } else if (SP_AREA.equals(m)) {
-            dragStartX = wx;
-            dragStartZ = wz;
-            setSpinner(areaX0, wx); setSpinner(areaZ0, wz);
-            setSpinner(areaX1, wx); setSpinner(areaZ1, wz);
+        Double y = keepY(m);
+        boolean isNew = !activeOverrides().containsKey(m.ovKey());
+        mutableOverrides().put(m.ovKey(),
+            new GameLauncher.EnemyOverride(m.ovType(), m.ovIdx(), wx, y, wz));
+        // Fila nueva → hay que crear el nodo; si ya existía basta con refrescar sus dos
+        // campos, porque reconstruir la lista en cada píxel del arrastre destruiría los
+        // TextField sesenta veces por segundo.
+        if (isNew) {
+            rebuildEnemyRows();
+        } else {
+            syncEnemyRow(m.ovKey(), wx, wz);
             redrawMap();
         }
     }
 
-    private void onMapDragged(MouseEvent e) {
-        if (!SP_AREA.equals(spawnModeName())) return;
-        setSpinner(areaX0, dragStartX);
-        setSpinner(areaZ0, dragStartZ);
-        setSpinner(areaX1, clampWorld(worldXAt(e.getX())));
-        setSpinner(areaZ1, clampWorld(worldZAt(e.getY())));
-        redrawMap();
+    /** Y actual del override (o null = auto): arrastrar en XZ no debe perderla. */
+    private Double keepY(BobMap.Marker m) {
+        GameLauncher.EnemyOverride ov = activeOverrides().get(m.ovKey());
+        return ov == null ? null : ov.y();
     }
 
-    private static void setSpinner(Spinner<Integer> s, double v) {
-        if (s == null) return;
-        int iv = (int) Math.round(v);
-        if (s.getValueFactory() instanceof SpinnerValueFactory.IntegerSpinnerValueFactory f) {
-            iv = Math.max(f.getMin(), Math.min(f.getMax(), iv));
+    /**
+     * Edición manual de X / Y / Z. Y vacía o "auto" = auto-floor; se ofrece porque hay
+     * sitios (islas, la cima) donde el find_floor del C acierta y otros (sobre agua,
+     * huecos) donde el enemigo se queda quieto y hay que dar la altura a mano.
+     */
+    private void openEnemyDialog(BobMap.Marker m) {
+        // El diálogo llega por Platform.runLater, así que entre el doble click y esta
+        // línea el usuario pudo cambiar de foco, de instancia o de acto. Sin esta
+        // comprobación el OK escribía el override en el conjunto equivocado.
+        if (!editingEnemies() || markerByKey(m.ovKey()) == null) return;
+        final int targetKey = activeEnemyKey();
+
+        GameLauncher.EnemyOverride cur = activeOverrides().get(m.ovKey());
+        double curX = cur != null ? cur.x() : m.x();
+        double curZ = cur != null ? cur.z() : m.z();
+        Double curY = cur != null ? cur.y() : null;
+
+        TextField fx = coordField(curX, 80);
+        TextField fz = coordField(curZ, 80);
+        TextField fy = coordField(0, 80);
+        fy.setText(curY == null ? "" : fmtCoord(curY));
+        fy.setPromptText("auto");
+
+        GridPane g = new GridPane();
+        g.setHgap(8);
+        g.setVgap(6);
+        g.setPadding(new Insets(10));
+        g.addRow(0, label("X", 11, TEXT2, false), fx);
+        g.addRow(1, label("Y", 11, TEXT2, false), fy);
+        g.addRow(2, label("Z", 11, TEXT2, false), fz);
+        g.add(label("Y vacía = suelo automático", 10, TEXT2, false), 0, 3, 2, 1);
+
+        Dialog<ButtonType> dlg = new Dialog<>();
+        dlg.setTitle("Enemigo " + m.ovKey());
+        dlg.setHeaderText(m.kind().label + " · idx " + m.ovIdx()
+                          + "\noriginal: " + (int) m.x() + ", " + (int) m.z());
+        dlg.getDialogPane().getStyleClass().add("enemy-dialog");
+        dlg.getDialogPane().getStylesheets().add(cssUri());
+        dlg.getDialogPane().setContent(g);
+        dlg.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
+        if (mapCanvas != null && mapCanvas.getScene() != null) {
+            dlg.initOwner(mapCanvas.getScene().getWindow());
         }
-        s.getValueFactory().setValue(iv);
+
+        if (dlg.showAndWait().orElse(ButtonType.CANCEL) != ButtonType.OK) return;
+        // Se escribe en el conjunto que estaba activo al ABRIR el diálogo, no en el que
+        // esté activo ahora: el diálogo es modal respecto a la ventana, pero su bucle
+        // anidado sigue procesando eventos y la instancia activa pudo cambiar.
+        if (activeEnemyKey() != targetKey) return;
+        mutableOverrides().put(m.ovKey(), new GameLauncher.EnemyOverride(
+            m.ovType(), m.ovIdx(),
+            clampWorld(parseD(fx, curX)), parseY(fy), clampWorld(parseD(fz, curZ))));
+        rebuildEnemyRows();
+    }
+
+    // ── Enemy flags handed to GameLauncher ────────────────────
+    /**
+     * Mapa listo para {@link GameLauncher.TrainingConfig}.
+     *
+     * <p>Con "todas" marcado se emite SOLO la clave -1 (sale como {@code --enemy},
+     * común a todas las instancias); si no, solo las claves por instancia. Los dos
+     * conjuntos se conservan en memoria al alternar el checkbox: mezclarlos daría
+     * overrides duplicados para el mismo enemigo y el C se quedaría con el primero,
+     * que es exactamente el tipo de comportamiento que nadie espera.
+     */
+    private java.util.Map<Integer, List<GameLauncher.EnemyOverride>> currentEnemyCfg() {
+        java.util.Map<Integer, List<GameLauncher.EnemyOverride>> out = new java.util.TreeMap<>();
+        boolean all = enemyAllCheck != null && enemyAllCheck.isSelected();
+        for (java.util.Map.Entry<Integer, java.util.LinkedHashMap<String, GameLauncher.EnemyOverride>>
+                 en : enemyOverrides.entrySet()) {
+            int k = en.getKey();
+            if (all != (k < 0)) continue;
+            if (en.getValue().isEmpty()) continue;
+            out.put(k, new ArrayList<>(en.getValue().values()));
+        }
+        return out;
     }
 
     // ── Drawing ───────────────────────────────────────────────
@@ -771,18 +1392,7 @@ public class LevelSelector extends Application {
             g.strokeLine(0, p, MAP_PX, p);
         }
 
-        // Area rectangle under everything else, so markers stay readable on top
-        if (SP_AREA.equals(spawnModeName())) {
-            double[] a = areaValues();
-            double x = sx(Math.min(a[0], a[2])), y = sy(Math.min(a[1], a[3]));
-            double w = Math.abs(sx(a[2]) - sx(a[0])), h = Math.abs(sy(a[3]) - sy(a[1]));
-            g.setFill(Color.web(ACCENT, 0.12));
-            g.fillRect(x, y, w, h);
-            g.setStroke(Color.web(ACCENT, 0.7));
-            g.strokeRect(x + 0.5, y + 0.5, w, h);
-        }
-
-        List<BobMap.Marker> enemies = BobMap.enemiesFor(selectedStarId());
+        List<BobMap.Marker> enemies = currentMarkers();
         for (BobMap.Marker m : enemies) drawMarker(g, m);
 
         drawWarp(g);
@@ -790,16 +1400,53 @@ public class LevelSelector extends Application {
 
         rebuildLegend(enemies);
         updateSpawnHint();
+        updateEnemyHint();
     }
 
+    /**
+     * Un marcador en su posición EFECTIVA (override si lo hay). Cuando hay override se
+     * pinta además un fantasma en la posición original unido por una línea: sin esa
+     * referencia es imposible saber de un vistazo qué se ha tocado y cuánto.
+     */
     private void drawMarker(GraphicsContext g, BobMap.Marker m) {
-        double cx = sx(m.x()), cy = sy(m.z()), r = m.kind().r;
+        double[] p = effectivePos(m);
+        double cx = sx(p[0]), cy = sy(p[1]), r = m.kind().r;
+        boolean moved = m.movable() && activeOverrides().containsKey(m.ovKey());
+        // La selección solo se pinta en modo enemigos: su aro es ENEMY_SEL_COL, el
+        // MISMO amarillo que los discos de spawn, así que un enemigo seleccionado que
+        // sobrevivía al volver a modo Mario se leía como un punto de aparición.
+        boolean sel   = editingEnemies() && m.movable() && m.ovKey().equals(selectedEnemyKey);
+
+        if (moved) {
+            double ox = sx(m.x()), oy = sy(m.z());
+            g.setStroke(Color.web(ENEMY_GHOST_COL, 0.85));
+            g.setLineWidth(1);
+            g.strokeOval(ox - r, oy - r, r * 2, r * 2);
+            g.setLineDashes(3, 3);
+            g.strokeLine(ox, oy, cx, cy);
+            g.setLineDashes((double[]) null);
+        }
+
         g.setFill(Color.web(m.kind().hex));
         g.fillOval(cx - r, cy - r, r * 2, r * 2);
         // Thin light outline: chain chomp is almost black and would vanish otherwise.
         g.setStroke(Color.web("#000000", 0.55));
         g.setLineWidth(1);
         g.strokeOval(cx - r, cy - r, r * 2, r * 2);
+
+        // Aro de "esto se puede agarrar", solo en modo enemigos: en modo Mario sería
+        // ruido sobre un plano que ahí es de solo lectura.
+        if (editingEnemies() && m.movable() && !sel) {
+            g.setStroke(Color.web(ACCENT, 0.9));
+            g.setLineWidth(1);
+            g.strokeOval(cx - r - 2.5, cy - r - 2.5, (r + 2.5) * 2, (r + 2.5) * 2);
+        }
+        if (sel) {
+            g.setStroke(Color.web(ENEMY_SEL_COL));
+            g.setLineWidth(1.8);
+            g.strokeOval(cx - r - 3, cy - r - 3, (r + 3) * 2, (r + 3) * 2);
+        }
+
         if (m.tag() != null) {
             g.setFill(Color.WHITE);
             g.setFont(TAG_FONT);
@@ -889,6 +1536,10 @@ public class LevelSelector extends Application {
         legendBox.add(legendItem(WARP_COL, "warp nivel"), i % 2, i / 2);
         i++;
         legendBox.add(legendItem(SPAWN_COL, "spawn (nº inst)"), i % 2, i / 2);
+        if (editingEnemies()) {
+            i++;
+            legendBox.add(legendItem(ENEMY_GHOST_COL, "posición original"), i % 2, i / 2);
+        }
     }
 
     private HBox legendItem(String hex, String text) {
@@ -902,69 +1553,51 @@ public class LevelSelector extends Application {
         if (spawnHint == null) return;
         int n = instanceCount();
         String m = spawnModeName();
-        if (SP_DEFAULT.equals(m)) {
-            spawnHint.setText("sin --spawn-mode: warp del nivel en las " + n + " instancias");
-        } else if (SP_FIXED.equals(m)) {
+        if (SP_FIXED.equals(m)) {
             int k = fixedRowList.size();
             spawnHint.setText("fixed: " + k + (k == 1 ? " punto" : " puntos") + " → " + n
                               + (n == 1 ? " instancia" : " instancias")
                               + (k < n ? " (round-robin)" : ""));
-        } else if (SP_AREA.equals(m)) {
-            double[] a = areaValues();
-            spawnHint.setText("random_area: seed " + seedValue() + " · "
-                + (int) Math.abs(a[2] - a[0]) + "×" + (int) Math.abs(a[3] - a[1]) + " uds");
         } else {
-            int k = selectedPresets().size();
-            spawnHint.setText(k == 0
-                ? "preset: ningún preset marcado → se ignoraría el spawn"
-                : "preset: " + k + " de " + BobMap.PRESETS.size() + " activos → " + n
-                  + (n == 1 ? " instancia" : " instancias"));
+            spawnHint.setText("sin --spawn-mode: warp del nivel en las " + n + " instancias");
         }
     }
 
+    /**
+     * Cuántos overrides lleva el conjunto activo y si pasa del tope del binario.
+     * El runner recorta al 32 y avisa, pero enterarse en la UI antes de lanzar es
+     * bastante mejor que leerlo en la terminal cuando ya está entrenando.
+     */
+    private void updateEnemyHint() {
+        if (enemyHint == null) return;
+        int k = activeOverrides().size();
+        String target = (enemyAllCheck != null && enemyAllCheck.isSelected())
+            ? "--enemy (todas)"
+            : "--enemy-set " + activeEnemyKey();
+        enemyHint.setText(k > ENEMY_MAX
+            ? target + ": " + k + " overrides → el runner recorta a " + ENEMY_MAX
+            : target + ": " + k + (k == 1 ? " override" : " overrides"));
+    }
+
     // ── Spawn flags handed to GameLauncher ────────────────────
-    private record SpawnCfg(GameLauncher.SpawnMode mode, List<double[]> spawns,
-                            double[] area, Double y, Long seed) {}
+    private record SpawnCfg(GameLauncher.SpawnMode mode, List<double[]> spawns) {}
 
     /**
      * Translates the UI into runner flags.
      *
-     * <p>One wrinkle: --spawn-mode preset has NO way to select a subset (runner.py owns
-     * the list). So all four boxes ticked → preset mode (let Python use its own table,
-     * which keeps the two in sync by construction); any subset → fixed mode carrying
-     * exactly the ticked coordinates. Same resulting spawns either way.
+     * <p>Solo hay dos salidas posibles, las mismas dos que acepta {@code --spawn-mode}:
+     * DEFAULT (no se emite nada y el juego usa su warp) y FIXED con la tabla de puntos
+     * que el runner reparte round-robin entre las instancias.
      */
     private SpawnCfg currentSpawnCfg() {
-        String m = spawnModeName();
-        if (SP_FIXED.equals(m)) {
-            List<double[]> out = new ArrayList<>();
-            for (double[] r : fixedValues()) {
-                out.add(new double[] { r[0], Double.NaN, r[1], r[2] });  // NaN = auto-floor
-            }
-            return new SpawnCfg(GameLauncher.SpawnMode.FIXED, out, null, null, null);
+        if (!SP_FIXED.equals(spawnModeName())) {
+            return new SpawnCfg(GameLauncher.SpawnMode.DEFAULT, List.of());
         }
-        if (SP_AREA.equals(m)) {
-            double[] a = areaValues();
-            String yTxt = areaYField == null ? "" : areaYField.getText().trim();
-            Double y = null;
-            if (!yTxt.isEmpty()) {
-                try { y = Double.valueOf(yTxt); } catch (NumberFormatException ignored) { }
-            }
-            return new SpawnCfg(GameLauncher.SpawnMode.RANDOM_AREA, List.of(),
-                                a, y, seedValue());
+        List<double[]> out = new ArrayList<>();
+        for (double[] r : fixedValues()) {
+            out.add(new double[] { r[0], Double.NaN, r[1], r[2] });  // NaN = auto-floor
         }
-        if (SP_PRESET.equals(m)) {
-            List<BobMap.Preset> ps = selectedPresets();
-            if (ps.size() == BobMap.PRESETS.size()) {
-                return new SpawnCfg(GameLauncher.SpawnMode.PRESET, List.of(), null, null, null);
-            }
-            List<double[]> out = new ArrayList<>();
-            for (BobMap.Preset p : ps) {
-                out.add(new double[] { p.x(), Double.NaN, p.z(), p.yaw() });
-            }
-            return new SpawnCfg(GameLauncher.SpawnMode.FIXED, out, null, null, null);
-        }
-        return new SpawnCfg(GameLauncher.SpawnMode.DEFAULT, List.of(), null, null, null);
+        return new SpawnCfg(GameLauncher.SpawnMode.FIXED, out);
     }
 
     // ── Small styled controls used by the spawn panels ────────
@@ -982,20 +1615,6 @@ public class LevelSelector extends Application {
         f.setMinWidth(w);
         f.setMaxWidth(w);
         return f;
-    }
-
-    private Spinner<Integer> coordSpinner(int def) {
-        Spinner<Integer> s = new Spinner<>(
-            new SpinnerValueFactory.IntegerSpinnerValueFactory(
-                (int) BobMap.WORLD_MIN, (int) BobMap.WORLD_MAX, def, 100));
-        s.setEditable(true);
-        s.setPrefWidth(72);
-        s.setMaxWidth(72);
-        s.focusedProperty().addListener((o, was, is) -> {
-            if (!is) s.increment(0);
-        });
-        s.valueProperty().addListener((o, a, b) -> redrawMap());
-        return s;
     }
 
     private Button miniButton(String text) {
@@ -1165,7 +1784,12 @@ public class LevelSelector extends Application {
         }
         updateLoadTexts();
         // The map draws one marker per instance, so the instance count is an input to it.
-        redrawMap();
+        // El rebuild va DESPUÉS y a mano: refreshEnemyInstances() silencia el listener
+        // del combo, así que al bajar el número de instancias (4 → 2 editando la 3) la
+        // selección se movía a la 1 y la tabla seguía mostrando los overrides de la 3.
+        refreshEnemyInstances();
+        if (editingEnemies()) endMapDrag();
+        rebuildEnemyRows();
     }
 
     // ── Launch row ─────────────────────────────────────────────
@@ -1183,6 +1807,11 @@ public class LevelSelector extends Application {
             renderToggle.setText(n ? "⬛ Sin render" : "⬜ Render");
             renderToggle.setStyle(renderToggleStyle(n));
         });
+
+        muteMusicCheck = new CheckBox("Silenciar música");
+        muteMusicCheck.getStyleClass().add("spawn-check");
+        muteMusicCheck.setAccessibleText("Silencia la música del juego (los efectos de sonido se mantienen)");
+        muteMusicCheck.setSelected(false);
 
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
@@ -1202,6 +1831,7 @@ public class LevelSelector extends Application {
             // Only route left: Java owns ONE python process; python owns the N instances.
             // renderToggle selected == "sin render", so --render goes when NOT selected.
             boolean render = renderToggle == null || !renderToggle.isSelected();
+            boolean noMusic = muteMusicCheck != null && muteMusicCheck.isSelected();
             SpawnCfg sp = currentSpawnCfg();
             runTraining(new GameLauncher.TrainingConfig(
                 GameLauncher.DEFAULT_ENV_ID,
@@ -1217,13 +1847,12 @@ public class LevelSelector extends Application {
                 "rl_" + System.currentTimeMillis(),
                 sp.mode(),
                 sp.spawns(),
-                sp.area(),
-                sp.y(),
-                sp.seed()
+                noMusic,
+                currentEnemyCfg()
             ));
         });
 
-        HBox row = new HBox(12, hint, renderToggle, spacer, btn);
+        HBox row = new HBox(12, hint, renderToggle, muteMusicCheck, spacer, btn);
         row.setAlignment(Pos.CENTER_LEFT);
         updateInstanceTexts(instanceCount());
         return row;
@@ -1452,12 +2081,19 @@ public class LevelSelector extends Application {
     // ── Helpers ────────────────────────────────────────────────
     private Label label(String text, int size, String color, boolean bold) {
         Label l = new Label(text);
-        l.setStyle(
-            "-fx-font-family:monospace; -fx-font-size:" + size + "px;" +
-            " -fx-text-fill:" + color + ";" +
-            (bold ? " -fx-font-weight:bold;" : "")
-        );
+        l.setStyle(labelStyle(size, color, bold));
         return l;
+    }
+
+    /**
+     * El estilo inline de un label, aparte para poder recolorearlo después. Un
+     * setTextFill() no serviría: el estilo inline gana a los valores puestos por
+     * código, así que recolorear exige volver a escribir la cadena completa.
+     */
+    private static String labelStyle(int size, String color, boolean bold) {
+        return "-fx-font-family:monospace; -fx-font-size:" + size + "px;" +
+               " -fx-text-fill:" + color + ";" +
+               (bold ? " -fx-font-weight:bold;" : "");
     }
 
     private Separator divider() {

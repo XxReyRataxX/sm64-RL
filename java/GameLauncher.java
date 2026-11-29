@@ -7,17 +7,35 @@ public class GameLauncher {
     /** Default env id registered in gymnasium_env/__init__.py */
     public static final String DEFAULT_ENV_ID = "gymnasium_env/Killer-v0";
 
-    /** Valor de --spawn-mode del runner. DEFAULT = no emitir el flag. */
+    /**
+     * Valor de --spawn-mode del runner. DEFAULT = no emitir el flag.
+     *
+     * <p>Son los dos únicos modos que acepta {@code gymnasium_env/runner.py}
+     * ({@code choices=['default','fixed']}): añadir aquí uno que el runner no
+     * conozca haría que argparse abortara el lanzamiento.
+     */
     public enum SpawnMode {
         DEFAULT("default"),
-        FIXED("fixed"),
-        RANDOM_AREA("random_area"),
-        PRESET("preset");
+        FIXED("fixed");
 
         private final String flag;
         SpawnMode(String flag) { this.flag = flag; }
         public String flag() { return flag; }
     }
+
+    /**
+     * Un override de posición de enemigo: {@code --enemy TYPE,IDX,X,Y,Z}.
+     *
+     * <p>{@code type} es uno de los nombres CLI ({@code goomba}, {@code spawner},
+     * {@code bobomb}, {@code bobomb_still}, {@code koopa} — ver
+     * {@code BobMap.OV_*}) e {@code idx} el índice dentro de ese tipo.
+     *
+     * <p>{@code y == null} significa auto-floor: se emite el literal {@code auto} y
+     * el binario resuelve la altura con {@code find_floor()}. Se usa {@code Double}
+     * y no NaN (como en {@code spawns}) porque aquí no hay firma {@code double[]}
+     * que respetar y un null es más difícil de ignorar por accidente.
+     */
+    public record EnemyOverride(String type, int idx, double x, Double y, double z) {}
 
     /**
      * Configuration handed to the Python RL runner.
@@ -29,8 +47,12 @@ public class GameLauncher {
      *       significa "sin Y", y el runner la manda como campo vacío para que el
      *       binario C la resuelva con find_floor(). Se usa NaN y no un Double porque
      *       la firma acordada con el launcher es {@code double[]}.</li>
-     *   <li>{@code spawnArea}: {x0, z0, x1, z1}.</li>
      * </ul>
+     *
+     * <p>{@code enemiesPerInstance}: overrides de enemigos indexados por instancia.
+     * La clave {@code -1} es el conjunto COMÚN (sale como {@code --enemy}, lo aplica
+     * el runner a todas las instancias); las claves {@code 0..N-1} son por instancia
+     * y salen como {@code --enemy-set K:...}. Mapa null o vacío = ningún flag.
      */
     public record TrainingConfig(
         String  envId,
@@ -46,9 +68,8 @@ public class GameLauncher {
         String  shmPrefix,
         SpawnMode      spawnMode,
         List<double[]> spawns,
-        double[]       spawnArea,
-        Double         spawnY,
-        Long           spawnSeed
+        boolean        noMusic,
+        java.util.Map<Integer, List<EnemyOverride>> enemiesPerInstance
     ) {
         /** Atajo para las rutas que no tocan spawn: mantiene el warp del juego. */
         public TrainingConfig(String envId, String courseId, int starId, double speed,
@@ -56,7 +77,18 @@ public class GameLauncher {
                               int maxSteps, String algo, String shmPrefix) {
             this(envId, courseId, starId, speed, instances, render, mode, episodes,
                  maxSteps, algo, shmPrefix,
-                 SpawnMode.DEFAULT, List.of(), null, null, null);
+                 SpawnMode.DEFAULT, List.of(), false, java.util.Map.of());
+        }
+
+        /** Atajo para las rutas con spawn pero sin overrides de enemigos. */
+        public TrainingConfig(String envId, String courseId, int starId, double speed,
+                              int instances, boolean render, String mode, int episodes,
+                              int maxSteps, String algo, String shmPrefix,
+                              SpawnMode spawnMode, List<double[]> spawns,
+                              boolean noMusic) {
+            this(envId, courseId, starId, speed, instances, render, mode, episodes,
+                 maxSteps, algo, shmPrefix, spawnMode, spawns, noMusic,
+                 java.util.Map.of());
         }
     }
 
@@ -116,7 +148,9 @@ public class GameLauncher {
         args.add("--algo");       args.add(cfg.algo());
         args.add("--mode");       args.add(cfg.mode());
         if (cfg.render()) args.add("--render");
+        if (cfg.noMusic()) args.add("--no-music");
         appendSpawnArgs(args, cfg);
+        appendEnemyArgs(args, cfg);
         return args;
     }
 
@@ -144,17 +178,45 @@ public class GameLauncher {
                          + "," + num(s[2]) + "," + num(s[3]));
             }
         }
-        double[] area = cfg.spawnArea();
-        if (area != null && area.length == 4) {
-            args.add("--spawn-area");
-            args.add(num(area[0]) + "," + num(area[1]) + ","
-                     + num(area[2]) + "," + num(area[3]));
-        }
-        if (cfg.spawnY() != null) {
-            args.add("--spawn-y"); args.add(num(cfg.spawnY()));
-        }
-        if (cfg.spawnSeed() != null) {
-            args.add("--spawn-seed"); args.add(String.valueOf(cfg.spawnSeed()));
+    }
+
+    /**
+     * Flags de enemigos. Clave -1 → {@code --enemy TYPE,IDX,X,Y,Z} (común a todas las
+     * instancias); clave K ≥ 0 → {@code --enemy-set K:TYPE,IDX,X,Y,Z}.
+     *
+     * <p>Las claves se emiten ordenadas (el -1 primero) para que el comando sea
+     * reproducible: con un HashMap el orden de iteración puede cambiar entre JVMs y
+     * dos lanzamientos idénticos imprimirían líneas distintas en la terminal.
+     *
+     * <p>Las claves ≥ instances se descartan aquí: el runner aborta si un
+     * {@code --enemy-set} apunta a una instancia que no existe, y es mejor ignorar un
+     * override huérfano (bajar el número de instancias en la UI no borra los que ya
+     * había) que no poder lanzar.
+     */
+    private static void appendEnemyArgs(List<String> args, TrainingConfig cfg) {
+        java.util.Map<Integer, List<EnemyOverride>> per = cfg.enemiesPerInstance();
+        if (per == null || per.isEmpty()) return;
+
+        List<Integer> keys = new ArrayList<>(per.keySet());
+        java.util.Collections.sort(keys);
+        for (Integer key : keys) {
+            if (key == null) continue;
+            int k = key;
+            if (k >= cfg.instances()) continue;
+            List<EnemyOverride> list = per.get(key);
+            if (list == null) continue;
+            for (EnemyOverride ov : list) {
+                if (ov == null || ov.type() == null || ov.idx() < 0) continue;
+                String body = ov.type() + "," + ov.idx() + "," + num(ov.x()) + ","
+                            + (ov.y() == null ? "auto" : num(ov.y())) + "," + num(ov.z());
+                if (k < 0) {
+                    args.add("--enemy");
+                    args.add(body);
+                } else {
+                    args.add("--enemy-set");
+                    args.add(k + ":" + body);
+                }
+            }
         }
     }
 

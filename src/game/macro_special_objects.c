@@ -1,4 +1,5 @@
 #include <PR/ultratypes.h>
+#include <stdio.h>
 
 #include "sm64.h"
 #include "object_helpers.h"
@@ -10,6 +11,10 @@
 #include "macro_presets.h"
 
 #include "special_presets.h"
+
+#include "engine/surface_collision.h"
+
+#include "pc/enemy_override.h"
 
 /*
  * Converts the rotation value supplied by macro objects into one
@@ -112,6 +117,15 @@ void spawn_macro_objects(s16 areaIndex, s16 *macroObjList) {
     struct Object *newObj;
     struct LoadedPreset preset;
 
+    // --enemy: contador por tipo de enemigo, en orden de aparicion en la lista
+    // de macro objects. Local a la llamada -> se reinicia en cada carga de area,
+    // que es exactamente el ciclo de vida que queremos (ver src/pc/enemy_override.h).
+    s16 typeCount[EK_COUNT];
+    s32 ovIdx;
+    for (ovIdx = 0; ovIdx < EK_COUNT; ovIdx++) {
+        typeCount[ovIdx] = 0;
+    }
+
     gMacroObjectDefaultParent.header.gfx.areaIndex = areaIndex;
     gMacroObjectDefaultParent.header.gfx.activeAreaIndex = areaIndex;
 
@@ -143,6 +157,37 @@ void spawn_macro_objects(s16 areaIndex, s16 *macroObjList) {
                 (macroObject[MACRO_OBJ_PARAMS] & 0xFF00) + (preset.param & 0x00FF);
         }
 
+        // --enemy: si este preset es un enemigo trackeable, numerarlo dentro de su
+        // tipo y, si hay override para ese slot, reescribir su posicion.
+        if (gEnemyOverrideCount > 0) {
+            s8 kind = enemy_override_kind_from_preset(presetID);
+
+            if (kind >= 0) {
+                s16 slot = typeCount[kind]++;
+                const struct EnemyOverride *ov = enemy_override_find(kind, slot);
+
+                if (ov != NULL) {
+                    f32 newY = ov->y;
+                    struct Surface *floor = NULL;
+
+                    if (!ov->hasY) {
+                        newY = find_floor(ov->x, 20000.0f, ov->z, &floor) + 1.0f;
+                    }
+
+                    if (ov->hasY || floor != NULL) {
+                        macroObject[MACRO_OBJ_X] = (s16) ov->x;
+                        macroObject[MACRO_OBJ_Y] = (s16) newY;
+                        macroObject[MACRO_OBJ_Z] = (s16) ov->z;
+                    } else {
+                        fprintf(stderr,
+                                "[enemy] %s/%d sin suelo en (%.0f, %.0f): no se mueve\n",
+                                enemy_override_kind_name(kind), (int) slot, (double) ov->x,
+                                (double) ov->z);
+                    }
+                }
+            }
+        }
+
         // If object has been killed, prevent it from respawning
         if (((macroObject[MACRO_OBJ_PARAMS] >> 8) & RESPAWN_INFO_DONT_RESPAWN)
             != RESPAWN_INFO_DONT_RESPAWN) {
@@ -167,6 +212,20 @@ void spawn_macro_objects(s16 areaIndex, s16 *macroObjList) {
             newObj->respawnInfoType = RESPAWN_INFO_TYPE_16;
             newObj->respawnInfo = macroObjList - 1;
             newObj->parentObj = newObj;
+        }
+    }
+
+    // --enemy: avisar de los overrides cuyo indice no existe en esta area.
+    // EK_KOOPA se excluye: no es un macro object (ver spawn_objects_from_info).
+    for (ovIdx = 0; ovIdx < gEnemyOverrideCount; ovIdx++) {
+        s8 kind = gEnemyOverrides[ovIdx].kind;
+
+        if (kind >= 0 && kind < EK_COUNT && kind != EK_KOOPA
+            && gEnemyOverrides[ovIdx].idx >= typeCount[kind]) {
+            fprintf(stderr,
+                    "[enemy] %s/%d no existe en el area %d (hay %d): override ignorado\n",
+                    enemy_override_kind_name(kind), (int) gEnemyOverrides[ovIdx].idx,
+                    (int) areaIndex, (int) typeCount[kind]);
         }
     }
 }

@@ -42,7 +42,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import random
 import signal
 import sys
 import threading
@@ -64,16 +63,120 @@ from gymnasium_env.envs.sm64_connection import SM64Connection
 # sorpresas de "el spawn no era donde yo pedí".
 _S16_MIN, _S16_MAX = -32767, 32767
 
-# Presets de Bob-omb Battlefield. Y=None significa "deja que el C ponga el
-# suelo con find_floor()", que es lo que queremos en puntos del mapa cuya Y
-# exacta no nos sabemos de memoria.
-_BOB_PRESETS: list[tuple[float, float | None, float, float]] = [
-    (-6558.0, None, 6464.0,   0.0),   # salida — warp por defecto
-    ( 1636.0, None, -5567.0, 180.0),  # cima
-    (-5694.0, None,  5600.0,  90.0),  # cañón
-    (-6000.0, None,  2400.0,   0.0),  # red coin
-]
-_BOB_PRESET_NAMES = ['salida', 'cima', 'canon', 'red_coin']
+# ---------------------------------------------------------------------------
+# Enemy overrides — flags `--enemy TYPE,IDX,X,Y,Z` que el binario C acumula en
+# `gEnemyOverrides` (máx 32, ver ENEMY_OVERRIDE_MAX en enemy_override.h). El Y
+# admite la cadena literal "auto" para dejar que el C calcule el suelo con
+# find_floor(); X y Z se clampean a s16 como los spawns.
+# ---------------------------------------------------------------------------
+_ENEMY_TYPES = ('goomba', 'spawner', 'bobomb', 'bobomb_still', 'koopa')
+_ENEMY_OVERRIDE_MAX = 32   # Debe coincidir con el ENEMY_OVERRIDE_MAX del C.
+
+
+def _parse_enemy(raw: str) -> tuple[str, int, float, float | str, float]:
+    """Parsea "TYPE,IDX,X,Y,Z". Y acepta "auto" como marcador de auto-floor."""
+    parts = raw.split(',')
+    if len(parts) != 5:
+        raise argparse.ArgumentTypeError(
+            f'--enemy espera 5 campos "TYPE,IDX,X,Y,Z" (Y puede ser "auto"), '
+            f'recibí {len(parts)}: {raw!r}')
+    kind = parts[0].strip().lower()
+    if kind not in _ENEMY_TYPES:
+        raise argparse.ArgumentTypeError(
+            f'--enemy tipo desconocido {kind!r}; válidos: {", ".join(_ENEMY_TYPES)}')
+    try:
+        idx = int(parts[1])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f'--enemy IDX no es entero: {raw!r}') from exc
+    if idx < 0:
+        raise argparse.ArgumentTypeError(
+            f'--enemy IDX debe ser >= 0: {raw!r}')
+    try:
+        x = float(parts[2])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f'--enemy X no numérico: {raw!r}') from exc
+    y_raw = parts[3].strip()
+    y: float | str
+    if y_raw.lower() == 'auto':
+        y = 'auto'
+    else:
+        try:
+            y = float(y_raw)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f'--enemy Y debe ser numérico o "auto": {raw!r}') from exc
+    try:
+        z = float(parts[4])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f'--enemy Z no numérico: {raw!r}') from exc
+    return (kind, idx, x, y, z)
+
+
+def _parse_enemy_set(raw: str) -> tuple[int, tuple[str, int, float, float | str, float]]:
+    """Parsea "IDX_INST:TYPE,IDX,X,Y,Z"."""
+    if ':' not in raw:
+        raise argparse.ArgumentTypeError(
+            f'--enemy-set espera "IDX_INST:TYPE,IDX,X,Y,Z", falta ":" en {raw!r}')
+    head, rest = raw.split(':', 1)
+    try:
+        inst = int(head)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f'--enemy-set IDX_INST no es entero en {raw!r}') from exc
+    if inst < 0:
+        raise argparse.ArgumentTypeError(
+            f'--enemy-set IDX_INST debe ser >= 0: {raw!r}')
+    return (inst, _parse_enemy(rest))
+
+
+def _enemy_to_cli(kind: str, idx: int, x: float, y: float | str, z: float) -> list[str]:
+    """Convierte un override a "--enemy TYPE,IDX,X,Y,Z" para el binario."""
+    x = _clamp_s16(x, 'enemy-x')
+    z = _clamp_s16(z, 'enemy-z')
+    if isinstance(y, str):
+        y_field = 'auto'
+    else:
+        y = _clamp_s16(y, 'enemy-y')
+        y_field = f'{y:.3f}'
+    return ['--enemy', f'{kind},{idx},{x:.3f},{y_field},{z:.3f}']
+
+
+def _enemy_to_json(kind: str, idx: int, x: float, y: float | str, z: float) -> dict:
+    """Representación compacta para el evento @@ready."""
+    return {
+        'type': kind, 'idx': idx,
+        'x': round(x, 2),
+        'y': y if isinstance(y, str) else round(y, 2),
+        'z': round(z, 2),
+    }
+
+
+def enemy_args_for(idx: int, args: argparse.Namespace) -> tuple[list[str], list[dict]]:
+    """Construye los flags `--enemy` para la instancia idx y su vista JSON.
+
+    Combina los `--enemy` comunes (aplican a todas) con los `--enemy-set`
+    específicos de esta instancia. Cap duro en ENEMY_OVERRIDE_MAX: si se pasa,
+    se queda con los primeros N y se avisa.
+    """
+    common: list = list(getattr(args, 'enemy', []) or [])
+    per_inst: list = [spec for (i, spec) in (getattr(args, 'enemy_set', []) or [])
+                      if i == idx]
+    combined = common + per_inst
+    if len(combined) > _ENEMY_OVERRIDE_MAX:
+        log(f'[warn] instancia {idx}: {len(combined)} overrides de enemigo, '
+            f'tope es {_ENEMY_OVERRIDE_MAX}; se descartan los últimos '
+            f'{len(combined) - _ENEMY_OVERRIDE_MAX}')
+        combined = combined[:_ENEMY_OVERRIDE_MAX]
+
+    cli: list[str] = []
+    jsonified: list[dict] = []
+    for spec in combined:
+        cli += _enemy_to_cli(*spec)
+        jsonified.append(_enemy_to_json(*spec))
+    return cli, jsonified
 
 
 def _clamp_s16(v: float, name: str) -> float:
@@ -102,18 +205,6 @@ def _parse_spawn(raw: str) -> tuple[float, float | None, float, float]:
     return (x, y, z, yaw)
 
 
-def _parse_area(raw: str) -> tuple[float, float, float, float]:
-    """Parsea "x0,z0,x1,z1" (rectángulo XZ para random_area)."""
-    parts = raw.split(',')
-    if len(parts) != 4:
-        raise argparse.ArgumentTypeError(
-            f'--spawn-area espera "x0,z0,x1,z1", recibí {len(parts)} campos: {raw!r}')
-    try:
-        return tuple(float(v) for v in parts)  # type: ignore[return-value]
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f'--spawn-area con valor no numérico: {raw!r}') from exc
-
-
 def _spawn_to_cli(x: float, y: float | None, z: float, yaw: float) -> list[str]:
     """Convierte una tupla (X, Y, Z, YAW) en los flags que entiende el C.
 
@@ -137,14 +228,8 @@ def spawn_args_for(
     """Decide el spawn de la instancia `idx` y devuelve (flags_cli, tupla).
 
     El reparto depende del modo:
-      - default     → nada; mantener el warp por defecto del juego
-      - fixed       → round-robin sobre --spawn (K spawns, N instancias)
-      - random_area → muestreo uniforme XZ dentro de --spawn-area con una
-                      semilla derivada de --spawn-seed+idx; así dos ejecuciones
-                      con mismo seed dan exactamente las mismas posiciones
-                      por instancia (reproducibilidad por instancia, no solo
-                      por run global, que no serviría para debuggear casos)
-      - preset      → round-robin sobre la lista hardcoded de BoB
+      - default → nada; mantener el warp por defecto del juego
+      - fixed   → round-robin sobre --spawn (K spawns, N instancias)
     """
     mode = args.spawn_mode
     if mode == 'default':
@@ -155,23 +240,6 @@ def spawn_args_for(
         # limitamos a repartirlos.
         spawns = args.spawn
         tup = spawns[idx % len(spawns)]
-        return _spawn_to_cli(*tup), tup
-
-    if mode == 'random_area':
-        x0, z0, x1, z1 = args.spawn_area
-        # Semilla por instancia: si se usa solo args.spawn_seed todas las
-        # instancias comparten valor y pierden diversidad; +idx garantiza que
-        # cambian entre sí pero se mantienen reproducibles.
-        rng = random.Random((args.spawn_seed or 0) + idx * 1_000_003)
-        x = rng.uniform(min(x0, x1), max(x0, x1))
-        z = rng.uniform(min(z0, z1), max(z0, z1))
-        yaw = rng.uniform(0.0, 360.0)
-        y = args.spawn_y  # None → auto-floor en C
-        tup = (x, y, z, yaw)
-        return _spawn_to_cli(*tup), tup
-
-    if mode == 'preset':
-        tup = _BOB_PRESETS[idx % len(_BOB_PRESETS)]
         return _spawn_to_cli(*tup), tup
 
     return [], None
@@ -220,12 +288,16 @@ def run_connect(idx: int, args: argparse.Namespace, stop: threading.Event) -> No
     """
     shm_name = f'{args.shm_prefix}_{idx}'
     spawn_cli, spawn_tuple = spawn_args_for(idx, args)
+    enemy_cli, enemy_json = enemy_args_for(idx, args)
+    extra = ['--level', str(args.level),
+             '--star',  str(args.star),
+             '--speed', f'{args.speed:.1f}'] + spawn_cli + enemy_cli
+    if getattr(args, 'no_music', False):
+        extra.append('--no-music')
     conn = SM64Connection(
         shm_name=shm_name,
         game_binary=args.binary,
-        extra_args=['--level', str(args.level),
-                    '--star',  str(args.star),
-                    '--speed', f'{args.speed:.1f}'] + spawn_cli,
+        extra_args=extra,
         no_render=not args.render,
         timeout=args.step_timeout,
     )
@@ -242,6 +314,8 @@ def run_connect(idx: int, args: argparse.Namespace, stop: threading.Event) -> No
             x, y, z, yaw = spawn_tuple
             ready_fields['spawn'] = [round(x, 2), y if y is None else round(y, 2),
                                      round(z, 2), round(yaw, 2)]
+        if enemy_json:
+            ready_fields['enemies'] = enemy_json
         emit('ready', **ready_fields)
         log(f'[inst {idx}] shm={shm_name} nivel={args.level} estrella={args.star}')
 
@@ -316,6 +390,9 @@ def build_parser() -> argparse.ArgumentParser:
                         'en el throughput (1.0 ≈ 30 fps, 10.0 ≈ 300 fps)')
     p.add_argument('--render', action='store_true',
                    help='abre la ventana del juego (por defecto headless)')
+    p.add_argument('--no-music', action='store_true',
+                   help='silencia la música y jingles del juego (SFX intactos); '
+                        'se reenvía al binario como --no-music')
     p.add_argument('--algo', default='connect', choices=sorted(ALGOS),
                    help='qué ejecutar; "connect" solo mantiene el puente vivo')
     p.add_argument('--mode', default='train', choices=['train', 'eval'],
@@ -336,21 +413,25 @@ def build_parser() -> argparse.ArgumentParser:
     # Spawn overrides — todos opcionales; sin --spawn-mode se mantiene el warp
     # por defecto del juego. Ver `spawn_args_for()` para el reparto.
     p.add_argument('--spawn-mode', default='default',
-                   choices=['default', 'fixed', 'random_area', 'preset'],
+                   choices=['default', 'fixed'],
                    help='cómo repartir el spawn entre instancias; default = '
                         'sin override')
     p.add_argument('--spawn', action='append', type=_parse_spawn, default=[],
                    metavar='X,Y,Z,YAW',
                    help='spawn concreto (repetible); Y vacía = auto-floor, '
                         'YAW en grados. En modo fixed se reparten round-robin')
-    p.add_argument('--spawn-area', type=_parse_area, default=None,
-                   metavar='x0,z0,x1,z1',
-                   help='rectángulo XZ para modo random_area')
-    p.add_argument('--spawn-y', type=float, default=None,
-                   help='Y común para random_area; si falta → auto-floor en C')
-    p.add_argument('--spawn-seed', type=int, default=None,
-                   help='semilla de random_area para reproducibilidad '
-                        '(se deriva seed+idx por instancia)')
+
+    # Enemy overrides — se reenvían como --enemy al binario (acumula hasta
+    # ENEMY_OVERRIDE_MAX=32 por instancia). Ver `enemy_args_for()`.
+    p.add_argument('--enemy', action='append', type=_parse_enemy, default=[],
+                   metavar='TYPE,IDX,X,Y,Z',
+                   help='override común aplicado a TODAS las instancias '
+                        '(repetible). Y="auto" para auto-floor. '
+                        f'Tipos: {", ".join(_ENEMY_TYPES)}')
+    p.add_argument('--enemy-set', action='append', type=_parse_enemy_set, default=[],
+                   metavar='IDX_INST:TYPE,IDX,X,Y,Z',
+                   help='override de enemigo específico para la instancia '
+                        'IDX_INST (repetible). Se añade a los --enemy comunes')
     return p
 
 
@@ -381,8 +462,13 @@ def preflight(args: argparse.Namespace) -> None:
     # aquí y no a medio run cuando ya hay procesos vivos.
     if args.spawn_mode == 'fixed' and not args.spawn:
         problems.append('--spawn-mode fixed requiere al menos un --spawn X,Y,Z,YAW')
-    if args.spawn_mode == 'random_area' and args.spawn_area is None:
-        problems.append('--spawn-mode random_area requiere --spawn-area x0,z0,x1,z1')
+
+    # Enemy overrides: los --enemy-set apuntan a instancias reales
+    for (inst, _spec) in (getattr(args, 'enemy_set', []) or []):
+        if inst >= args.instances:
+            problems.append(
+                f'--enemy-set apunta a la instancia {inst} pero sólo hay '
+                f'{args.instances} (índices 0..{args.instances - 1})')
 
     if problems:
         raise SystemExit('\n'.join(f'[error] {p}' for p in problems))
