@@ -8,7 +8,8 @@ ninguna recompensa. El launcher (java/LevelSelector.java) lanza UN proceso:
         --binary /ruta/build/us_pc/sm64.us \
         --shm-prefix rl_1732556000 --instances 4 \
         --level 9 --star 1 --speed 1.0 [--render] \
-        --algo connect --mode train
+        --algo connect --mode train \
+        [--spawn-mode fixed --spawn 1000,,1000,90 --spawn -5694,,5600,180]
 
 ...y este runner lanza y es dueño de las N instancias del juego. Java NO toca
 nunca el binario en modo RL: si lo hiciera, la propiedad del proceso quedaría
@@ -47,6 +48,181 @@ import threading
 import time
 
 from gymnasium_env.envs.sm64_connection import SM64Connection
+
+
+# ---------------------------------------------------------------------------
+# Spawn overrides — flags que cablean --spawn-* del binario C a la línea de
+# comandos de cada instancia. El binario acepta `--spawn-x`, `--spawn-y`
+# (opcional: si falta, se calcula con find_floor), `--spawn-z` y `--spawn-yaw`
+# (grados). Aquí decidimos QUÉ coordenadas usa cada instancia; los flags en sí
+# son transparentes para este archivo, solo se concatenan a `extra_args`.
+# ---------------------------------------------------------------------------
+
+# Rango s16: el C acaba metiendo las coords en short, así que valores fuera de
+# [-32767, 32767] se truncan. Clampeamos antes y avisamos para que no haya
+# sorpresas de "el spawn no era donde yo pedí".
+_S16_MIN, _S16_MAX = -32767, 32767
+
+# ---------------------------------------------------------------------------
+# Enemy overrides — flags `--enemy TYPE,IDX,X,Z` que el binario C acumula en
+# `gEnemyOverrides` (máx 32, ver ENEMY_OVERRIDE_MAX en enemy_override.h). La Y
+# siempre se resuelve con find_floor() en el C: queremos que el enemigo caiga
+# al suelo en todos los casos, así que ya no se expone. X y Z se clampean a s16
+# como los spawns.
+# ---------------------------------------------------------------------------
+_ENEMY_TYPES = ('goomba', 'spawner', 'bobomb', 'bobomb_still', 'koopa')
+_ENEMY_OVERRIDE_MAX = 32   # Debe coincidir con el ENEMY_OVERRIDE_MAX del C.
+
+
+def _parse_enemy(raw: str) -> tuple[str, int, float, float]:
+    """Parsea "TYPE,IDX,X,Z". La Y se calcula en el C con find_floor()."""
+    parts = raw.split(',')
+    if len(parts) != 4:
+        raise argparse.ArgumentTypeError(
+            f'--enemy espera 4 campos "TYPE,IDX,X,Z", recibí {len(parts)}: {raw!r}')
+    kind = parts[0].strip().lower()
+    if kind not in _ENEMY_TYPES:
+        raise argparse.ArgumentTypeError(
+            f'--enemy tipo desconocido {kind!r}; válidos: {", ".join(_ENEMY_TYPES)}')
+    try:
+        idx = int(parts[1])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f'--enemy IDX no es entero: {raw!r}') from exc
+    if idx < 0:
+        raise argparse.ArgumentTypeError(
+            f'--enemy IDX debe ser >= 0: {raw!r}')
+    try:
+        x = float(parts[2])
+        z = float(parts[3])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f'--enemy X/Z no numérico: {raw!r}') from exc
+    return (kind, idx, x, z)
+
+
+def _parse_enemy_set(raw: str) -> tuple[int, tuple[str, int, float, float]]:
+    """Parsea "IDX_INST:TYPE,IDX,X,Z"."""
+    if ':' not in raw:
+        raise argparse.ArgumentTypeError(
+            f'--enemy-set espera "IDX_INST:TYPE,IDX,X,Z", falta ":" en {raw!r}')
+    head, rest = raw.split(':', 1)
+    try:
+        inst = int(head)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f'--enemy-set IDX_INST no es entero en {raw!r}') from exc
+    if inst < 0:
+        raise argparse.ArgumentTypeError(
+            f'--enemy-set IDX_INST debe ser >= 0: {raw!r}')
+    return (inst, _parse_enemy(rest))
+
+
+def _enemy_to_cli(kind: str, idx: int, x: float, z: float) -> list[str]:
+    """Convierte un override a "--enemy TYPE,IDX,X,Z" para el binario."""
+    x = _clamp_s16(x, 'enemy-x')
+    z = _clamp_s16(z, 'enemy-z')
+    return ['--enemy', f'{kind},{idx},{x:.3f},{z:.3f}']
+
+
+def _enemy_to_json(kind: str, idx: int, x: float, z: float) -> dict:
+    """Representación compacta para el evento @@ready."""
+    return {
+        'type': kind, 'idx': idx,
+        'x': round(x, 2),
+        'z': round(z, 2),
+    }
+
+
+def enemy_args_for(idx: int, args: argparse.Namespace) -> tuple[list[str], list[dict]]:
+    """Construye los flags `--enemy` para la instancia idx y su vista JSON.
+
+    Combina los `--enemy` comunes (aplican a todas) con los `--enemy-set`
+    específicos de esta instancia. Cap duro en ENEMY_OVERRIDE_MAX: si se pasa,
+    se queda con los primeros N y se avisa.
+    """
+    common: list = list(getattr(args, 'enemy', []) or [])
+    per_inst: list = [spec for (i, spec) in (getattr(args, 'enemy_set', []) or [])
+                      if i == idx]
+    combined = common + per_inst
+    if len(combined) > _ENEMY_OVERRIDE_MAX:
+        log(f'[warn] instancia {idx}: {len(combined)} overrides de enemigo, '
+            f'tope es {_ENEMY_OVERRIDE_MAX}; se descartan los últimos '
+            f'{len(combined) - _ENEMY_OVERRIDE_MAX}')
+        combined = combined[:_ENEMY_OVERRIDE_MAX]
+
+    cli: list[str] = []
+    jsonified: list[dict] = []
+    for spec in combined:
+        cli += _enemy_to_cli(*spec)
+        jsonified.append(_enemy_to_json(*spec))
+    return cli, jsonified
+
+
+def _clamp_s16(v: float, name: str) -> float:
+    """Clampa a rango s16 y avisa; el C lo haría igual pero en silencio."""
+    if v < _S16_MIN or v > _S16_MAX:
+        clamped = max(_S16_MIN, min(_S16_MAX, v))
+        log(f'[warn] {name}={v} fuera de rango s16, clampeado a {clamped}')
+        return clamped
+    return v
+
+
+def _parse_spawn(raw: str) -> tuple[float, float | None, float, float]:
+    """Parsea "X,Y,Z,YAW" con Y opcional (campo vacío → auto-floor)."""
+    parts = raw.split(',')
+    if len(parts) != 4:
+        raise argparse.ArgumentTypeError(
+            f'--spawn espera 4 campos "X,Y,Z,YAW" (Y puede ir vacía), '
+            f'recibí {len(parts)}: {raw!r}')
+    try:
+        x = float(parts[0])
+        y = float(parts[1]) if parts[1].strip() else None
+        z = float(parts[2])
+        yaw = float(parts[3])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'--spawn con valor no numérico: {raw!r}') from exc
+    return (x, y, z, yaw)
+
+
+def _spawn_to_cli(x: float, y: float | None, z: float, yaw: float) -> list[str]:
+    """Convierte una tupla (X, Y, Z, YAW) en los flags que entiende el C.
+
+    Y a None se omite: el binario llama a find_floor() cuando falta --spawn-y,
+    que es lo que querremos casi siempre (no hace falta saber la altura del
+    suelo desde Python).
+    """
+    x = _clamp_s16(x, 'spawn-x')
+    z = _clamp_s16(z, 'spawn-z')
+    out = ['--spawn-x', f'{x:.3f}', '--spawn-z', f'{z:.3f}',
+           '--spawn-yaw', f'{yaw:.3f}']
+    if y is not None:
+        y = _clamp_s16(y, 'spawn-y')
+        out += ['--spawn-y', f'{y:.3f}']
+    return out
+
+
+def spawn_args_for(
+    idx: int, args: argparse.Namespace,
+) -> tuple[list[str], tuple[float, float | None, float, float] | None]:
+    """Decide el spawn de la instancia `idx` y devuelve (flags_cli, tupla).
+
+    El reparto depende del modo:
+      - default → nada; mantener el warp por defecto del juego
+      - fixed   → round-robin sobre --spawn (K spawns, N instancias)
+    """
+    mode = args.spawn_mode
+    if mode == 'default':
+        return [], None
+
+    if mode == 'fixed':
+        # La validación de "hay al menos uno" ya se hizo en preflight; aquí nos
+        # limitamos a repartirlos.
+        spawns = args.spawn
+        tup = spawns[idx % len(spawns)]
+        return _spawn_to_cli(*tup), tup
+
+    return [], None
 
 # ---------------------------------------------------------------------------
 # Eventos / log — un solo lock para que los hilos no entrelacen líneas.
@@ -91,12 +267,17 @@ def run_connect(idx: int, args: argparse.Namespace, stop: threading.Event) -> No
     algoritmo, y como diagnóstico de C ↔ Python ↔ Java cuando algo falle.
     """
     shm_name = f'{args.shm_prefix}_{idx}'
+    spawn_cli, spawn_tuple = spawn_args_for(idx, args)
+    enemy_cli, enemy_json = enemy_args_for(idx, args)
+    extra = ['--level', str(args.level),
+             '--star',  str(args.star),
+             '--speed', f'{args.speed:.1f}'] + spawn_cli + enemy_cli
+    if getattr(args, 'no_music', False):
+        extra.append('--no-music')
     conn = SM64Connection(
         shm_name=shm_name,
         game_binary=args.binary,
-        extra_args=['--level', str(args.level),
-                    '--star',  str(args.star),
-                    '--speed', f'{args.speed:.1f}'],
+        extra_args=extra,
         no_render=not args.render,
         timeout=args.step_timeout,
     )
@@ -105,7 +286,17 @@ def run_connect(idx: int, args: argparse.Namespace, stop: threading.Event) -> No
     # juego (y su shm y sus semáforos) en cuanto algo lance aquí dentro.
     try:
         conn.launch()
-        emit('ready', inst=idx, shm=shm_name)
+        # Incluir el spawn en `ready` ayuda a depurar desde la UI qué
+        # instancia arrancó dónde; None en Y significa auto-floor (lo resolvió
+        # el C con find_floor), no un dato que falte.
+        ready_fields: dict = {'inst': idx, 'shm': shm_name}
+        if spawn_tuple is not None:
+            x, y, z, yaw = spawn_tuple
+            ready_fields['spawn'] = [round(x, 2), y if y is None else round(y, 2),
+                                     round(z, 2), round(yaw, 2)]
+        if enemy_json:
+            ready_fields['enemies'] = enemy_json
+        emit('ready', **ready_fields)
         log(f'[inst {idx}] shm={shm_name} nivel={args.level} estrella={args.star}')
 
         s = conn.wait_for_level(args.warmup_max_steps)
@@ -179,6 +370,9 @@ def build_parser() -> argparse.ArgumentParser:
                         'en el throughput (1.0 ≈ 30 fps, 10.0 ≈ 300 fps)')
     p.add_argument('--render', action='store_true',
                    help='abre la ventana del juego (por defecto headless)')
+    p.add_argument('--no-music', action='store_true',
+                   help='silencia la música y jingles del juego (SFX intactos); '
+                        'se reenvía al binario como --no-music')
     p.add_argument('--algo', default='connect', choices=sorted(ALGOS),
                    help='qué ejecutar; "connect" solo mantiene el puente vivo')
     p.add_argument('--mode', default='train', choices=['train', 'eval'],
@@ -195,6 +389,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--step-timeout', type=float, default=2.0,
                    help='segundos de espera por frame antes de dar el juego '
                         'por colgado')
+
+    # Spawn overrides — todos opcionales; sin --spawn-mode se mantiene el warp
+    # por defecto del juego. Ver `spawn_args_for()` para el reparto.
+    p.add_argument('--spawn-mode', default='default',
+                   choices=['default', 'fixed'],
+                   help='cómo repartir el spawn entre instancias; default = '
+                        'sin override')
+    p.add_argument('--spawn', action='append', type=_parse_spawn, default=[],
+                   metavar='X,Y,Z,YAW',
+                   help='spawn concreto (repetible); Y vacía = auto-floor, '
+                        'YAW en grados. En modo fixed se reparten round-robin')
+
+    # Enemy overrides — se reenvían como --enemy al binario (acumula hasta
+    # ENEMY_OVERRIDE_MAX=32 por instancia). Ver `enemy_args_for()`.
+    p.add_argument('--enemy', action='append', type=_parse_enemy, default=[],
+                   metavar='TYPE,IDX,X,Z',
+                   help='override común aplicado a TODAS las instancias '
+                        '(repetible). La Y la calcula el C con find_floor(). '
+                        f'Tipos: {", ".join(_ENEMY_TYPES)}')
+    p.add_argument('--enemy-set', action='append', type=_parse_enemy_set, default=[],
+                   metavar='IDX_INST:TYPE,IDX,X,Z',
+                   help='override de enemigo específico para la instancia '
+                        'IDX_INST (repetible). Se añade a los --enemy comunes')
     return p
 
 
@@ -220,6 +437,18 @@ def preflight(args: argparse.Namespace) -> None:
                         f'  →  chmod +x {args.binary}')
     if args.instances < 1:
         problems.append('--instances tiene que ser >= 1')
+
+    # Validación cruzada de spawn: queremos que un error de configuración salte
+    # aquí y no a medio run cuando ya hay procesos vivos.
+    if args.spawn_mode == 'fixed' and not args.spawn:
+        problems.append('--spawn-mode fixed requiere al menos un --spawn X,Y,Z,YAW')
+
+    # Enemy overrides: los --enemy-set apuntan a instancias reales
+    for (inst, _spec) in (getattr(args, 'enemy_set', []) or []):
+        if inst >= args.instances:
+            problems.append(
+                f'--enemy-set apunta a la instancia {inst} pero sólo hay '
+                f'{args.instances} (índices 0..{args.instances - 1})')
 
     if problems:
         raise SystemExit('\n'.join(f'[error] {p}' for p in problems))

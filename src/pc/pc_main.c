@@ -1,5 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+#include <math.h>
 
 #ifdef TARGET_WEB
 #include <emscripten.h>
@@ -33,6 +35,10 @@
 
 #include "rl_state.h"
 
+#include "spawn_override.h"
+
+#include "enemy_override.h"
+
 #include "compat.h"
 
 #define CONFIG_FILE "sm64config.txt"
@@ -50,6 +56,113 @@ s8 gAutoStartActNum = 1;
 float gSpeedMultiplier = 1.0f;
 // Headless mode: when 1 the dummy graphics backend is used (no window, no GPU)
 s8 gNoRender = 0;
+
+// Silenciado de musica para RL (--no-music): la consume
+// seq_player_play_sequence() en src/audio/external.c; ver src/pc/no_music.h.
+// Los SFX NO se tocan.
+s8 gNoMusic = 0;
+
+// Override del spawn de Mario (--spawn-x / --spawn-y / --spawn-z / --spawn-yaw).
+// Lo consume init_mario() en src/game/mario.c; ver src/pc/spawn_override.h.
+s8 gSpawnOverride = 0;
+s8 gSpawnHasY = 0;
+f32 gSpawnX = 0.0f;
+f32 gSpawnY = 0.0f;
+f32 gSpawnZ = 0.0f;
+s16 gSpawnYaw = 0;
+
+// Flags de presencia internos: el override necesita al menos X y Z
+static s8 sSpawnHasX = 0;
+static s8 sSpawnHasZ = 0;
+
+// startPos de gMarioSpawnInfo es Vec3s, asi que las coordenadas se clampan a s16
+static f32 spawn_clamp_coord(const char *name, f32 v) {
+    if (v > 32767.0f) {
+        fprintf(stderr, "[spawn] %s = %f fuera de rango s16, clampado a 32767\n", name, (double) v);
+        return 32767.0f;
+    }
+    if (v < -32767.0f) {
+        fprintf(stderr, "[spawn] %s = %f fuera de rango s16, clampado a -32767\n", name, (double) v);
+        return -32767.0f;
+    }
+    return v;
+}
+
+// Las coordenadas de macro objects y de SpawnInfo::startPos son s16
+static f32 enemy_clamp_coord(const char *axis, f32 v) {
+    if (v > 32767.0f) {
+        fprintf(stderr, "[enemy] %s = %f fuera de rango s16, clampado a 32767\n", axis, (double) v);
+        return 32767.0f;
+    }
+    if (v < -32767.0f) {
+        fprintf(stderr, "[enemy] %s = %f fuera de rango s16, clampado a -32767\n", axis, (double) v);
+        return -32767.0f;
+    }
+    return v;
+}
+
+// Parsea un "TYPE,IDX,X,Z" de --enemy y lo anade a gEnemyOverrides. La Y se
+// resuelve siempre con find_floor() en el consumer (hasY=0), para que el
+// enemigo caiga al suelo sin que el usuario tenga que medirlo.
+// Cualquier error solo avisa por stderr; el arranque continua sin ese override.
+static void enemy_override_parse(const char *spec) {
+    char buf[128];
+    char *fields[4];
+    char *tok;
+    s32 n = 0;
+    s8 kind;
+    s16 idx;
+    struct EnemyOverride *ov;
+
+    if (gEnemyOverrideCount >= ENEMY_OVERRIDE_MAX) {
+        fprintf(stderr, "[enemy] limite de %d overrides alcanzado, se ignora '%s'\n",
+                ENEMY_OVERRIDE_MAX, spec);
+        return;
+    }
+
+    strncpy(buf, spec, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+
+    for (tok = strtok(buf, ","); tok != NULL && n < 4; tok = strtok(NULL, ",")) {
+        fields[n++] = tok;
+    }
+    if (n != 4) {
+        fprintf(stderr, "[enemy] '%s' no tiene el formato TYPE,IDX,X,Z: se ignora\n", spec);
+        return;
+    }
+
+    kind = enemy_override_kind_from_name(fields[0]);
+    if (kind < 0) {
+        fprintf(stderr,
+                "[enemy] tipo desconocido '%s' (validos: goomba, spawner, bobomb, "
+                "bobomb_still, koopa): se ignora\n",
+                fields[0]);
+        return;
+    }
+
+    idx = (s16) atoi(fields[1]);
+    if (idx < 0) {
+        fprintf(stderr, "[enemy] indice negativo en '%s': se ignora\n", spec);
+        return;
+    }
+    if (enemy_override_find(kind, idx) != NULL) {
+        fprintf(stderr, "[enemy] %s/%d ya tenia override, el anterior gana: se ignora '%s'\n",
+                enemy_override_kind_name(kind), (int) idx, spec);
+        return;
+    }
+
+    ov = &gEnemyOverrides[gEnemyOverrideCount];
+    ov->kind = kind;
+    ov->idx = idx;
+    ov->x = enemy_clamp_coord("X", (f32) atof(fields[2]));
+    ov->z = enemy_clamp_coord("Z", (f32) atof(fields[3]));
+    ov->hasY = 0;
+    ov->y = 0.0f;
+
+    gEnemyOverrideCount++;
+    fprintf(stderr, "[enemy] override %s/%d -> (%.0f, auto-floor, %.0f)\n",
+            enemy_override_kind_name(kind), (int) idx, (double) ov->x, (double) ov->z);
+}
 
 // RL state export (--state-shm <name> / --state-sync)
 static const char *sRLShmName = NULL;
@@ -276,12 +389,40 @@ int main(int argc, char *argv[]) {
             if (gSpeedMultiplier > 100.0f) gSpeedMultiplier = 100.0f;
         } else if (strcmp(argv[i], "--no-render") == 0) {
             gNoRender = 1;
+        } else if (strcmp(argv[i], "--no-music") == 0) {
+            gNoMusic = 1;
         } else if (strcmp(argv[i], "--state-shm") == 0 && i + 1 < argc) {
             sRLShmName = argv[++i];
         } else if (strcmp(argv[i], "--state-sync") == 0) {
             sRLSyncMode = 1;
+        } else if (strcmp(argv[i], "--spawn-x") == 0 && i + 1 < argc) {
+            gSpawnX = spawn_clamp_coord("--spawn-x", (f32) atof(argv[++i]));
+            sSpawnHasX = 1;
+        } else if (strcmp(argv[i], "--spawn-y") == 0 && i + 1 < argc) {
+            gSpawnY = spawn_clamp_coord("--spawn-y", (f32) atof(argv[++i]));
+            gSpawnHasY = 1;
+        } else if (strcmp(argv[i], "--spawn-z") == 0 && i + 1 < argc) {
+            gSpawnZ = spawn_clamp_coord("--spawn-z", (f32) atof(argv[++i]));
+            sSpawnHasZ = 1;
+        } else if (strcmp(argv[i], "--spawn-yaw") == 0 && i + 1 < argc) {
+            // grados -> unidades de angulo s16 de N64 (65536 por vuelta)
+            f32 deg = fmodf((f32) atof(argv[++i]), 360.0f);
+            gSpawnYaw = (s16) (s32) (deg * 65536.0f / 360.0f);
+        } else if (strcmp(argv[i], "--enemy") == 0 && i + 1 < argc) {
+            enemy_override_parse(argv[++i]);
         }
     }
+
+    // El override solo se activa con X y Z; Y es opcional (auto-floor)
+    if (sSpawnHasX && sSpawnHasZ) {
+        gSpawnOverride = 1;
+        fprintf(stderr, "[spawn] override activo: x=%f z=%f y=%s yaw=%d\n", (double) gSpawnX,
+                (double) gSpawnZ, gSpawnHasY ? "explicita" : "auto-floor", (int) gSpawnYaw);
+    } else if (sSpawnHasX || sSpawnHasZ || gSpawnHasY) {
+        fprintf(stderr, "[spawn] se ignora el override: hacen falta al menos --spawn-x y --spawn-z\n");
+        gSpawnHasY = 0;
+    }
+
     main_func();
     return 0;
 }
