@@ -692,7 +692,7 @@ public class LevelSelector extends Application {
     private VBox buildEnemyPanel() {
         Label head = label("Overrides de posición (--enemy)", 11, TEXT2, false);
         HBox cols = new HBox(4, colHeader("objeto", 80), colHeader("X", 52),
-                                colHeader("Z", 52), colHeader("Y", 44));
+                                colHeader("Z", 52));
 
         enemyRows = new VBox(3);
         enemyRows.setStyle("-fx-background-color:transparent;");
@@ -804,7 +804,7 @@ public class LevelSelector extends Application {
     }
 
     /** Controles de una fila, para poder refrescarla sin reconstruir la lista. */
-    private record EnemyRowUi(Label name, TextField x, TextField z, TextField y) {}
+    private record EnemyRowUi(Label name, TextField x, TextField z) {}
 
     private final java.util.Map<String, EnemyRowUi> enemyRowUi = new java.util.HashMap<>();
     /** Mientras se vuelcan valores a los campos, sus listeners no deben re-escribir. */
@@ -820,14 +820,11 @@ public class LevelSelector extends Application {
 
         TextField fx = coordField(ov.x(), 52);
         TextField fz = coordField(ov.z(), 52);
-        TextField fy = coordField(0, 44);
-        fy.setText(ov.y() == null ? "" : fmtCoord(ov.y()));
-        fy.setPromptText("auto");
 
-        // Se escribe al mapa en cada tecla (igual que las filas de spawn): parseD y
-        // parseY toleran el texto a medio escribir, así que no hace falta commit.
-        for (TextField f : new TextField[] { fx, fz, fy }) {
-            f.textProperty().addListener((o, a, b) -> patchOverride(key, fx, fy, fz));
+        // Se escribe al mapa en cada tecla (igual que las filas de spawn): parseD
+        // tolera el texto a medio escribir, así que no hace falta commit.
+        for (TextField f : new TextField[] { fx, fz }) {
+            f.textProperty().addListener((o, a, b) -> patchOverride(key, fx, fz));
             f.focusedProperty().addListener((o, was, is) -> {
                 if (is) selectEnemy(key);
             });
@@ -841,12 +838,12 @@ public class LevelSelector extends Application {
             rebuildEnemyRows();
         });
 
-        HBox row = new HBox(4, name, fx, fz, fy, del);
+        HBox row = new HBox(4, name, fx, fz, del);
         row.setAlignment(Pos.CENTER_LEFT);
         // selectEnemy y NO rebuildEnemyRows: reconstruir la lista destruiría el
         // TextField sobre el que se acaba de hacer click y el foco se perdería.
         row.setOnMousePressed(e -> selectEnemy(key));
-        enemyRowUi.put(key, new EnemyRowUi(name, fx, fz, fy));
+        enemyRowUi.put(key, new EnemyRowUi(name, fx, fz));
         return row;
     }
 
@@ -868,7 +865,7 @@ public class LevelSelector extends Application {
     }
 
     /**
-     * Vuelca los tres campos de una fila al mapa sin reconstruir la lista.
+     * Vuelca los campos X / Z de una fila al mapa sin reconstruir la lista.
      *
      * <p>El guarda {@code enemyRowUi} no es cosmético: los TextField de una fila ya
      * destruida siguen vivos mientras su lambda exista, y si la fila pertenecía a otra
@@ -876,7 +873,7 @@ public class LevelSelector extends Application {
      * conjunto que ahora está activo. Solo se acepta la escritura si la fila que la
      * manda es la que está en pantalla.
      */
-    private void patchOverride(String key, TextField fx, TextField fy, TextField fz) {
+    private void patchOverride(String key, TextField fx, TextField fz) {
         if (syncingRows) return;
         EnemyRowUi live = enemyRowUi.get(key);
         if (live == null || live.x() != fx) return;
@@ -885,7 +882,6 @@ public class LevelSelector extends Application {
         mutableOverrides().put(key, new GameLauncher.EnemyOverride(
             old.type(), old.idx(),
             clampWorld(parseD(fx, old.x())),
-            parseY(fy),
             clampWorld(parseD(fz, old.z()))));
         redrawMap();
     }
@@ -900,18 +896,6 @@ public class LevelSelector extends Application {
             ui.z().setText(fmtCoord(z));
         } finally {
             syncingRows = false;
-        }
-    }
-
-    /** Campo Y: vacío (o basura) = auto-floor, que es lo que el C espera por defecto. */
-    private static Double parseY(TextField f) {
-        if (f == null) return null;
-        String t = f.getText() == null ? "" : f.getText().trim();
-        if (t.isEmpty() || t.equalsIgnoreCase("auto")) return null;
-        try {
-            return Double.valueOf(t);
-        } catch (NumberFormatException e) {
-            return null;
         }
     }
 
@@ -1272,10 +1256,9 @@ public class LevelSelector extends Application {
         }
         double wx = clampWorld(worldXAt(e.getX()));
         double wz = clampWorld(worldZAt(e.getY()));
-        Double y = keepY(m);
         boolean isNew = !activeOverrides().containsKey(m.ovKey());
         mutableOverrides().put(m.ovKey(),
-            new GameLauncher.EnemyOverride(m.ovType(), m.ovIdx(), wx, y, wz));
+            new GameLauncher.EnemyOverride(m.ovType(), m.ovIdx(), wx, wz));
         // Fila nueva → hay que crear el nodo; si ya existía basta con refrescar sus dos
         // campos, porque reconstruir la lista en cada píxel del arrastre destruiría los
         // TextField sesenta veces por segundo.
@@ -1287,16 +1270,9 @@ public class LevelSelector extends Application {
         }
     }
 
-    /** Y actual del override (o null = auto): arrastrar en XZ no debe perderla. */
-    private Double keepY(BobMap.Marker m) {
-        GameLauncher.EnemyOverride ov = activeOverrides().get(m.ovKey());
-        return ov == null ? null : ov.y();
-    }
-
     /**
-     * Edición manual de X / Y / Z. Y vacía o "auto" = auto-floor; se ofrece porque hay
-     * sitios (islas, la cima) donde el find_floor del C acierta y otros (sobre agua,
-     * huecos) donde el enemigo se queda quieto y hay que dar la altura a mano.
+     * Edición manual de X / Z. La altura no se edita: el binario la resuelve siempre
+     * con {@code find_floor()} a partir de (X, Z).
      */
     private void openEnemyDialog(BobMap.Marker m) {
         // El diálogo llega por Platform.runLater, así que entre el doble click y esta
@@ -1308,22 +1284,17 @@ public class LevelSelector extends Application {
         GameLauncher.EnemyOverride cur = activeOverrides().get(m.ovKey());
         double curX = cur != null ? cur.x() : m.x();
         double curZ = cur != null ? cur.z() : m.z();
-        Double curY = cur != null ? cur.y() : null;
 
         TextField fx = coordField(curX, 80);
         TextField fz = coordField(curZ, 80);
-        TextField fy = coordField(0, 80);
-        fy.setText(curY == null ? "" : fmtCoord(curY));
-        fy.setPromptText("auto");
 
         GridPane g = new GridPane();
         g.setHgap(8);
         g.setVgap(6);
         g.setPadding(new Insets(10));
         g.addRow(0, label("X", 11, TEXT2, false), fx);
-        g.addRow(1, label("Y", 11, TEXT2, false), fy);
-        g.addRow(2, label("Z", 11, TEXT2, false), fz);
-        g.add(label("Y vacía = suelo automático", 10, TEXT2, false), 0, 3, 2, 1);
+        g.addRow(1, label("Z", 11, TEXT2, false), fz);
+        g.add(label("altura: suelo automático", 10, TEXT2, false), 0, 2, 2, 1);
 
         Dialog<ButtonType> dlg = new Dialog<>();
         dlg.setTitle("Enemigo " + m.ovKey());
@@ -1344,7 +1315,7 @@ public class LevelSelector extends Application {
         if (activeEnemyKey() != targetKey) return;
         mutableOverrides().put(m.ovKey(), new GameLauncher.EnemyOverride(
             m.ovType(), m.ovIdx(),
-            clampWorld(parseD(fx, curX)), parseY(fy), clampWorld(parseD(fz, curZ))));
+            clampWorld(parseD(fx, curX)), clampWorld(parseD(fz, curZ))));
         rebuildEnemyRows();
     }
 

@@ -24,18 +24,16 @@ public class GameLauncher {
     }
 
     /**
-     * Un override de posición de enemigo: {@code --enemy TYPE,IDX,X,Y,Z}.
+     * Un override de posición de enemigo: {@code --enemy TYPE,IDX,X,Z}.
      *
      * <p>{@code type} es uno de los nombres CLI ({@code goomba}, {@code spawner},
      * {@code bobomb}, {@code bobomb_still}, {@code koopa} — ver
      * {@code BobMap.OV_*}) e {@code idx} el índice dentro de ese tipo.
      *
-     * <p>{@code y == null} significa auto-floor: se emite el literal {@code auto} y
-     * el binario resuelve la altura con {@code find_floor()}. Se usa {@code Double}
-     * y no NaN (como en {@code spawns}) porque aquí no hay firma {@code double[]}
-     * que respetar y un null es más difícil de ignorar por accidente.
+     * <p>La altura no se expone: el binario la resuelve siempre con
+     * {@code find_floor()} a partir de (X, Z).
      */
-    public record EnemyOverride(String type, int idx, double x, Double y, double z) {}
+    public record EnemyOverride(String type, int idx, double x, double z) {}
 
     /**
      * Configuration handed to the Python RL runner.
@@ -181,8 +179,8 @@ public class GameLauncher {
     }
 
     /**
-     * Flags de enemigos. Clave -1 → {@code --enemy TYPE,IDX,X,Y,Z} (común a todas las
-     * instancias); clave K ≥ 0 → {@code --enemy-set K:TYPE,IDX,X,Y,Z}.
+     * Flags de enemigos. Clave -1 → {@code --enemy TYPE,IDX,X,Z} (común a todas las
+     * instancias); clave K ≥ 0 → {@code --enemy-set K:TYPE,IDX,X,Z}.
      *
      * <p>Las claves se emiten ordenadas (el -1 primero) para que el comando sea
      * reproducible: con un HashMap el orden de iteración puede cambiar entre JVMs y
@@ -207,8 +205,8 @@ public class GameLauncher {
             if (list == null) continue;
             for (EnemyOverride ov : list) {
                 if (ov == null || ov.type() == null || ov.idx() < 0) continue;
-                String body = ov.type() + "," + ov.idx() + "," + num(ov.x()) + ","
-                            + (ov.y() == null ? "auto" : num(ov.y())) + "," + num(ov.z());
+                String body = ov.type() + "," + ov.idx() + "," + num(ov.x())
+                            + "," + num(ov.z());
                 if (k < 0) {
                     args.add("--enemy");
                     args.add(body);

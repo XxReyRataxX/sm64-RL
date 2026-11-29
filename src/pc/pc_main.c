@@ -101,11 +101,13 @@ static f32 enemy_clamp_coord(const char *axis, f32 v) {
     return v;
 }
 
-// Parsea un "TYPE,IDX,X,Y,Z" de --enemy y lo anade a gEnemyOverrides.
+// Parsea un "TYPE,IDX,X,Z" de --enemy y lo anade a gEnemyOverrides. La Y se
+// resuelve siempre con find_floor() en el consumer (hasY=0), para que el
+// enemigo caiga al suelo sin que el usuario tenga que medirlo.
 // Cualquier error solo avisa por stderr; el arranque continua sin ese override.
 static void enemy_override_parse(const char *spec) {
     char buf[128];
-    char *fields[5];
+    char *fields[4];
     char *tok;
     s32 n = 0;
     s8 kind;
@@ -121,11 +123,11 @@ static void enemy_override_parse(const char *spec) {
     strncpy(buf, spec, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
 
-    for (tok = strtok(buf, ","); tok != NULL && n < 5; tok = strtok(NULL, ",")) {
+    for (tok = strtok(buf, ","); tok != NULL && n < 4; tok = strtok(NULL, ",")) {
         fields[n++] = tok;
     }
-    if (n != 5) {
-        fprintf(stderr, "[enemy] '%s' no tiene el formato TYPE,IDX,X,Y,Z: se ignora\n", spec);
+    if (n != 4) {
+        fprintf(stderr, "[enemy] '%s' no tiene el formato TYPE,IDX,X,Z: se ignora\n", spec);
         return;
     }
 
@@ -153,21 +155,13 @@ static void enemy_override_parse(const char *spec) {
     ov->kind = kind;
     ov->idx = idx;
     ov->x = enemy_clamp_coord("X", (f32) atof(fields[2]));
-    ov->z = enemy_clamp_coord("Z", (f32) atof(fields[4]));
-
-    // "auto" se compara ANTES de atof: atof("auto") devuelve 0 sin error.
-    if (strcmp(fields[3], "auto") == 0) {
-        ov->hasY = 0;
-        ov->y = 0.0f;
-    } else {
-        ov->hasY = 1;
-        ov->y = enemy_clamp_coord("Y", (f32) atof(fields[3]));
-    }
+    ov->z = enemy_clamp_coord("Z", (f32) atof(fields[3]));
+    ov->hasY = 0;
+    ov->y = 0.0f;
 
     gEnemyOverrideCount++;
-    fprintf(stderr, "[enemy] override %s/%d -> (%.0f, %s, %.0f)\n",
-            enemy_override_kind_name(kind), (int) idx, (double) ov->x,
-            ov->hasY ? "explicita" : "auto-floor", (double) ov->z);
+    fprintf(stderr, "[enemy] override %s/%d -> (%.0f, auto-floor, %.0f)\n",
+            enemy_override_kind_name(kind), (int) idx, (double) ov->x, (double) ov->z);
 }
 
 // RL state export (--state-shm <name> / --state-sync)

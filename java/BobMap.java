@@ -63,7 +63,7 @@ public final class BobMap {
 
     // ── Tipos CLI de --enemy (enum EnemyKind en src/pc/enemy_override.h) ──
     /**
-     * Nombres aceptados por {@code --enemy TYPE,IDX,X,Y,Z}. Deben coincidir
+     * Nombres aceptados por {@code --enemy TYPE,IDX,X,Z}. Deben coincidir
      * literalmente con {@code sEnemyKindNames} de {@code src/pc/enemy_override.c}
      * y con {@code _ENEMY_TYPES} de {@code gymnasium_env/runner.py}.
      */
@@ -77,7 +77,7 @@ public final class BobMap {
      * tag = texto corto dibujado encima del marcador (p.ej. "3"); puede ser null.
      *
      * <p>{@code ovType} / {@code ovIdx} identifican el marcador frente al flag
-     * {@code --enemy TYPE,IDX,X,Y,Z}. {@code ovType == null} (y {@code ovIdx == -1})
+     * {@code --enemy TYPE,IDX,X,Z}. {@code ovType == null} (y {@code ovIdx == -1})
      * significa "este objeto NO se puede mover": el binario solo parchea goombas,
      * spawners, bob-ombs y el koopa, así que chain chomp, king bob-omb, bombas de
      * agua, buddies y bolas de bolos se dibujan como referencia y nada más.

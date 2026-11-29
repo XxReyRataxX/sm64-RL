@@ -64,22 +64,22 @@ from gymnasium_env.envs.sm64_connection import SM64Connection
 _S16_MIN, _S16_MAX = -32767, 32767
 
 # ---------------------------------------------------------------------------
-# Enemy overrides — flags `--enemy TYPE,IDX,X,Y,Z` que el binario C acumula en
-# `gEnemyOverrides` (máx 32, ver ENEMY_OVERRIDE_MAX en enemy_override.h). El Y
-# admite la cadena literal "auto" para dejar que el C calcule el suelo con
-# find_floor(); X y Z se clampean a s16 como los spawns.
+# Enemy overrides — flags `--enemy TYPE,IDX,X,Z` que el binario C acumula en
+# `gEnemyOverrides` (máx 32, ver ENEMY_OVERRIDE_MAX en enemy_override.h). La Y
+# siempre se resuelve con find_floor() en el C: queremos que el enemigo caiga
+# al suelo en todos los casos, así que ya no se expone. X y Z se clampean a s16
+# como los spawns.
 # ---------------------------------------------------------------------------
 _ENEMY_TYPES = ('goomba', 'spawner', 'bobomb', 'bobomb_still', 'koopa')
 _ENEMY_OVERRIDE_MAX = 32   # Debe coincidir con el ENEMY_OVERRIDE_MAX del C.
 
 
-def _parse_enemy(raw: str) -> tuple[str, int, float, float | str, float]:
-    """Parsea "TYPE,IDX,X,Y,Z". Y acepta "auto" como marcador de auto-floor."""
+def _parse_enemy(raw: str) -> tuple[str, int, float, float]:
+    """Parsea "TYPE,IDX,X,Z". La Y se calcula en el C con find_floor()."""
     parts = raw.split(',')
-    if len(parts) != 5:
+    if len(parts) != 4:
         raise argparse.ArgumentTypeError(
-            f'--enemy espera 5 campos "TYPE,IDX,X,Y,Z" (Y puede ser "auto"), '
-            f'recibí {len(parts)}: {raw!r}')
+            f'--enemy espera 4 campos "TYPE,IDX,X,Z", recibí {len(parts)}: {raw!r}')
     kind = parts[0].strip().lower()
     if kind not in _ENEMY_TYPES:
         raise argparse.ArgumentTypeError(
@@ -94,32 +94,18 @@ def _parse_enemy(raw: str) -> tuple[str, int, float, float | str, float]:
             f'--enemy IDX debe ser >= 0: {raw!r}')
     try:
         x = float(parts[2])
+        z = float(parts[3])
     except ValueError as exc:
         raise argparse.ArgumentTypeError(
-            f'--enemy X no numérico: {raw!r}') from exc
-    y_raw = parts[3].strip()
-    y: float | str
-    if y_raw.lower() == 'auto':
-        y = 'auto'
-    else:
-        try:
-            y = float(y_raw)
-        except ValueError as exc:
-            raise argparse.ArgumentTypeError(
-                f'--enemy Y debe ser numérico o "auto": {raw!r}') from exc
-    try:
-        z = float(parts[4])
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f'--enemy Z no numérico: {raw!r}') from exc
-    return (kind, idx, x, y, z)
+            f'--enemy X/Z no numérico: {raw!r}') from exc
+    return (kind, idx, x, z)
 
 
-def _parse_enemy_set(raw: str) -> tuple[int, tuple[str, int, float, float | str, float]]:
-    """Parsea "IDX_INST:TYPE,IDX,X,Y,Z"."""
+def _parse_enemy_set(raw: str) -> tuple[int, tuple[str, int, float, float]]:
+    """Parsea "IDX_INST:TYPE,IDX,X,Z"."""
     if ':' not in raw:
         raise argparse.ArgumentTypeError(
-            f'--enemy-set espera "IDX_INST:TYPE,IDX,X,Y,Z", falta ":" en {raw!r}')
+            f'--enemy-set espera "IDX_INST:TYPE,IDX,X,Z", falta ":" en {raw!r}')
     head, rest = raw.split(':', 1)
     try:
         inst = int(head)
@@ -132,24 +118,18 @@ def _parse_enemy_set(raw: str) -> tuple[int, tuple[str, int, float, float | str,
     return (inst, _parse_enemy(rest))
 
 
-def _enemy_to_cli(kind: str, idx: int, x: float, y: float | str, z: float) -> list[str]:
-    """Convierte un override a "--enemy TYPE,IDX,X,Y,Z" para el binario."""
+def _enemy_to_cli(kind: str, idx: int, x: float, z: float) -> list[str]:
+    """Convierte un override a "--enemy TYPE,IDX,X,Z" para el binario."""
     x = _clamp_s16(x, 'enemy-x')
     z = _clamp_s16(z, 'enemy-z')
-    if isinstance(y, str):
-        y_field = 'auto'
-    else:
-        y = _clamp_s16(y, 'enemy-y')
-        y_field = f'{y:.3f}'
-    return ['--enemy', f'{kind},{idx},{x:.3f},{y_field},{z:.3f}']
+    return ['--enemy', f'{kind},{idx},{x:.3f},{z:.3f}']
 
 
-def _enemy_to_json(kind: str, idx: int, x: float, y: float | str, z: float) -> dict:
+def _enemy_to_json(kind: str, idx: int, x: float, z: float) -> dict:
     """Representación compacta para el evento @@ready."""
     return {
         'type': kind, 'idx': idx,
         'x': round(x, 2),
-        'y': y if isinstance(y, str) else round(y, 2),
         'z': round(z, 2),
     }
 
@@ -424,12 +404,12 @@ def build_parser() -> argparse.ArgumentParser:
     # Enemy overrides — se reenvían como --enemy al binario (acumula hasta
     # ENEMY_OVERRIDE_MAX=32 por instancia). Ver `enemy_args_for()`.
     p.add_argument('--enemy', action='append', type=_parse_enemy, default=[],
-                   metavar='TYPE,IDX,X,Y,Z',
+                   metavar='TYPE,IDX,X,Z',
                    help='override común aplicado a TODAS las instancias '
-                        '(repetible). Y="auto" para auto-floor. '
+                        '(repetible). La Y la calcula el C con find_floor(). '
                         f'Tipos: {", ".join(_ENEMY_TYPES)}')
     p.add_argument('--enemy-set', action='append', type=_parse_enemy_set, default=[],
-                   metavar='IDX_INST:TYPE,IDX,X,Y,Z',
+                   metavar='IDX_INST:TYPE,IDX,X,Z',
                    help='override de enemigo específico para la instancia '
                         'IDX_INST (repetible). Se añade a los --enemy comunes')
     return p
