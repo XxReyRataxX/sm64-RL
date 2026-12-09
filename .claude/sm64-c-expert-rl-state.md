@@ -125,11 +125,54 @@ tipos de ancho fijo de `<stdint.h>` y **no** los aliases del codebase (`s8`/`s16
 | `isDead`, `starCollected`, `inLevel`, `inAir` | `uint8_t` ×4 | derivados (§9.8). Cubren 4 bytes exactos, sin `_pad` |
 | `numEnemies` | `uint32_t` | derivado, guardado por `inLevel` (§10) |
 | `enemies[16]` | `struct RLEnemy` | derivado, guardado por `inLevel` (§10) |
+| `framesHeld` | `uint32_t` | metadato del hold (§9.6.1). **Invariante: siempre ≥ 1** |
+| `publishReason` | `uint32_t` | bitmask `RL_PUB_*` (§9.6.1) |
+| `healthMin` | `int32_t` | mínimo de `health` visto durante el hold (§9.6.1) |
 | `actionBits` | `uint32_t` | **escrito por Python**. Siempre el ÚLTIMO campo |
 
-**Regla dura:** no reordenar ni insertar campos sin subir `RL_STATE_VERSION` (hoy `3`),
+**Regla dura:** no reordenar ni insertar campos sin subir `RL_STATE_VERSION` (hoy `4`),
 y `SHM_FMT` en `gymnasium_env/envs/sm64_connection.py` tiene que cambiar **en el mismo
 commit**.
+
+#### 9.6.1 Metadatos del hold (`framesHeld` / `publishReason` / `healthMin`)
+
+> Añadidos en `RL_STATE_VERSION 4` (2026-12-09), **con la feature de frame skip
+> APAGADA**: el ABI ya los transporta pero el juego sigue publicando **un frame por
+> frame**. Se insertaron **después de `enemies[]` y antes de `actionBits`** justamente
+> para no mover `offsetof(enemies) == 96` y mantener `offsetof(actionBits) == sizeof - 4`.
+
+Describen **cuánto avanzó el juego** desde la publicación anterior y **por qué** se
+publicó este frame. Valores que escribe hoy `rl_state_publish()`:
+
+| Campo | Rama `m != NULL` | Rama `m == NULL` / fuera de nivel |
+|-------|------------------|-----------------------------------|
+| `framesHeld` | `1` | `1` |
+| `publishReason` | `RL_PUB_DISABLED` | `RL_PUB_DISABLED` |
+| `healthMin` | `(int32_t)m->health` | `0` (coherente con `health` de esa rama) |
+
+**Invariante del ABI: `framesHeld >= 1` SIEMPRE.** Python puede dividir por él sin
+comprobar nada (p.ej. para normalizar recompensa por frame). Nunca vale 0, ni durante
+la carga, ni con la feature apagada.
+
+Bitmask `publishReason` (`RL_PUB_*` en `rl_state.h`, espejo `PUB_*` en
+`sm64_connection.py`). **Es un bitmask, no un enum**: varias razones pueden darse en el
+mismo frame (p.ej. `DEAD | MAXHOLD`).
+
+| Bit | Constante C | Constante Python | Significado |
+|-----|-------------|------------------|-------------|
+| `1u << 0` | `RL_PUB_DECIDABLE` | `PUB_DECIDABLE` | Mario está en un estado en que decidir importa |
+| `1u << 1` | `RL_PUB_DEAD` | `PUB_DEAD` | `isDead` pasó a 1 durante el hold |
+| `1u << 2` | `RL_PUB_STAR` | `PUB_STAR` | `starCollected` pasó a 1 durante el hold |
+| `1u << 3` | `RL_PUB_NOT_IN_LEVEL` | `PUB_NOT_IN_LEVEL` | `inLevel` pasó a 0 (carga / salida de área) |
+| `1u << 4` | `RL_PUB_MAXHOLD` | `PUB_MAXHOLD` | se agotó el límite de frames del hold |
+| `1u << 5` | `RL_PUB_DISABLED` | `PUB_DISABLED` | frame skip apagado: se publica cada frame |
+
+Hoy **solo se emite `RL_PUB_DISABLED`**. Los otros cinco bits están reservados y nunca
+se ponen: existen en el ABI para que el paso 2 no vuelva a bumpear la versión.
+
+**Pendiente:** el frame skip propiamente dicho (mantener una acción N frames, con
+`rl_state_tick()` / `rl_hold_reason()` y los flags CLI) está **sin implementar**; se
+documentará en una sección aparte cuando se cierre.
 
 `actionBits` se mantiene como último campo **a propósito**: así el lado Python puede
 calcular `ACTIONBITS_OFFSET = SHM_SIZE - 4` sin duplicar el formato, y cualquier bloque
@@ -139,22 +182,30 @@ de tamaño negativo porque el syntax-check del Makefile no garantiza C11) que va
 `sizeof(struct RLEnemy) == 28` y `offsetof(actionBits) == sizeof - 4`. El lado Python
 tiene tres `assert` equivalentes.
 
-Datos verificados (2026-11-26, x86-64 Linux, versión 3):
+Datos verificados (2026-12-09, x86-64 Linux, gcc, **versión 4**):
 
 ```
-sizeof(struct RLEnemy)                  == 28
-sizeof(struct RLStateShm)               == 548
-offsetof(struct RLStateShm, isDead)     == 88
-offsetof(struct RLStateShm, numEnemies) == 92
-offsetof(struct RLStateShm, enemies)    == 96
-offsetof(struct RLStateShm, actionBits) == 544
-Python: SHM_FMT = '<IIIfffffffiiiIIIIiiiIIBBBB' + 'I' + 'BBxx3ffiI'*16 + 'I'
-        struct.calcsize(SHM_FMT)   == 548   ✓
-        ACTIONBITS_OFFSET          == 544   ✓
+sizeof(struct RLEnemy)                     == 28
+sizeof(struct RLStateShm)                  == 560
+offsetof(struct RLStateShm, isDead)        == 88
+offsetof(struct RLStateShm, numEnemies)    == 92
+offsetof(struct RLStateShm, enemies)       == 96    (NO se movió al bumpear a 4)
+offsetof(struct RLStateShm, framesHeld)    == 544
+offsetof(struct RLStateShm, publishReason) == 548
+offsetof(struct RLStateShm, healthMin)     == 552
+offsetof(struct RLStateShm, actionBits)    == 556   == sizeof - 4  ✓
+Python: SHM_FMT = '<IIIfffffffiiiIIIIiiiIIBBBB' + 'I' + 'BBxx3ffiI'*16 + 'IIi' + 'I'
+        struct.calcsize(SHM_FMT)   == 560   ✓
+        ACTIONBITS_OFFSET          == 556   ✓
+        len(_FIELDS)               == 159   ✓ (cuadra con struct.unpack(SHM_FMT))
 ```
 
-Histórico (versión 2, por si hay binarios viejos rondando): `sizeof == 96`,
-`offsetof(actionBits) == 92`, `SHM_FMT = '<IIIfffffffiiiIIIIiiiIIBBBBI'`.
+Histórico, por si hay binarios viejos rondando:
+
+| Versión | `sizeof` | `offsetof(actionBits)` | `SHM_FMT` |
+|---------|----------|------------------------|-----------|
+| 2 | 96 | 92 | `'<IIIfffffffiiiIIIIiiiIIBBBBI'` |
+| 3 | 548 | 544 | `'<IIIfffffffiiiIIIIiiiIIBBBB' + 'I' + 'BBxx3ffiI'*16 + 'I'` |
 
 ### 9.7 Codificación de `actionBits` y backend de input
 
@@ -266,7 +317,8 @@ instala solo en caso de éxito, para no alterar el comportamiento del juego en m
 
 ## §10 Sistema de enemigos
 
-> Añadido en `RL_STATE_VERSION 3` (2026-11-26). Implementado en
+> Añadido en `RL_STATE_VERSION 3` (2026-11-26; el ABI va hoy por la **4**, ver
+> §9.6.1 — este bloque no cambió, solo se le añadieron campos detrás). Implementado en
 > `src/pc/rl_state.h` (`struct RLEnemy`, `RL_MAX_ENEMIES`, `RL_ENEMY_*`) y
 > `src/pc/rl_state.c` (`rl_collect_enemies()`, `rl_enemy_type_of()`).
 > El `observation_space` de Gymnasium **todavía no** consume este bloque: el ABI
@@ -462,6 +514,11 @@ commit**: si no, `SM64Connection` aborta el arranque con el mensaje
 "Recompila el juego…" (la comprobación de `head['version']` del §9.6), que es
 precisamente el comportamiento deseado frente a un binario viejo.
 
+**La versión vigente es la `4`** (2026-12-09): los metadatos del hold
+(`framesHeld`/`publishReason`/`healthMin`, §9.6.1) subieron 3 → 4 siguiendo la misma
+regla, y el lado Python (`SHM_VERSION = 4`, `SHM_FMT` con `'IIi'` antes de la `'I'`
+final, `_FIELDS` y el assert de 560 bytes) se tocó en el mismo commit.
+
 ### 10.10 Pendiente
 
 - El `observation_space` del entorno Gymnasium **no** incluye todavía los enemigos
@@ -480,7 +537,8 @@ precisamente el comportamiento deseado frente a un binario viejo.
 > arbitraria del área en vez de en el warp del nivel. Pensado para currículo de RL:
 > empezar el episodio cerca del objetivo e ir alejándolo.
 > **NO afecta al ABI de `rl_state`**: es solo input por CLI, no hay campo nuevo en la
-> shm, `RL_STATE_VERSION` sigue en `3` y `SHM_FMT` no cambia.
+> shm ni cambia `SHM_FMT`. (La versión del ABI es hoy la `4`, pero no por esto: la
+> subió el bloque de metadatos del hold, §9.6.1.)
 
 ### 11.1 Flags CLI
 

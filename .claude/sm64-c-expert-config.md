@@ -264,6 +264,8 @@ Scripts disponibles en `.claude/scripts/`:
 | 2026-11-25 | Eliminado el modo Manual de la UI: §2 reescrita (Java ya no lanza el binario, lanza el runner de Python; velocidad por Spinner 1–100; `GameLauncher.launch`/`showError` borrados) | doc only (`LevelSelector.java`, `GameLauncher.java`) |
 | 2026-11-26 | Añadido flag `--no-music` + global `gNoMusic` (silencia música de nivel y jingles, mantiene SFX) → ver §12 | `src/pc/no_music.h` (nuevo), `src/pc/pc_main.c`, `src/audio/external.c` |
 | 2026-11-26 | Añadido flag repetible `--enemy TYPE,IDX,X,Y,Z` (override de posición de enemigos de BoB) → ver §13 | `src/pc/enemy_override.h` + `.c` (nuevos), `src/pc/pc_main.c`, `src/game/macro_special_objects.c`, `src/game/object_list_processor.c` |
+| 2026-12-09 | **Frame skip paso 1** — bump de ABI `RL_STATE_VERSION 3→4` con la feature **APAGADA**: campos `framesHeld`/`publishReason`/`healthMin` (tras `enemies[]`, antes de `actionBits`) + bitmask `RL_PUB_*`; `sizeof` 548→560, `offsetof(actionBits)` 544→556, `offsetof(enemies)` sin mover (96). Lado Python en el mismo commit (`SHM_VERSION = 4`, `SHM_FMT` con `'IIi'`, `_FIELDS`, assert 560, constantes `PUB_*`) → ver §9.6.1 en `sm64-c-expert-rl-state.md` | `src/pc/rl_state.h`, `src/pc/rl_state.c`, `gymnasium_env/envs/sm64_connection.py` |
+| 2026-12-09 | Frame skip paso 2 (`rl_state_tick()`, `rl_hold_reason()`, flags CLI `--hold-until-decidable` / `--max-hold`) **PENDIENTE**: no implementado; §2 no tiene esos args todavía | — |
 
 ---
 
@@ -325,8 +327,10 @@ Falta (si se quiere): propagarlo desde `gymnasium_env/runner.py` y la UI JavaFX.
 
 > Añadido 2026-11-26. Permite reubicar enemigos concretos del área para currículo
 > de RL (acercar/alejar amenazas sin tocar la física ni el nivel original).
-> **NO afecta al ABI de `rl_state`**: `RL_STATE_VERSION` sigue en `3` y `SHM_FMT`
-> no cambia. Es input por CLI, igual que `--spawn-*` (§11 del fichero rl-state).
+> **NO afecta al ABI de `rl_state`**: no hay campo nuevo en la shm ni cambia `SHM_FMT`.
+> Es input por CLI, igual que `--spawn-*` (§11 del fichero rl-state). (La versión del
+> ABI es hoy la `4`, pero no por esto: la subió el bloque de metadatos del hold,
+> §9.6.1 del fichero rl-state.)
 
 ### 13.1 Flag CLI
 
