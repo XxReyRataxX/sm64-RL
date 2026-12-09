@@ -167,6 +167,7 @@ static void enemy_override_parse(const char *spec) {
 // RL state export (--state-shm <name> / --state-sync)
 static const char *sRLShmName = NULL;
 static int sRLSyncMode = 0;
+static s8 sRLMaxHoldGiven = 0;   // solo para avisar si se dio --max-hold sin el hold
 
 static struct AudioAPI *audio_api;
 static struct GfxWindowManagerAPI *wm_api;
@@ -223,10 +224,12 @@ void produce_one_frame(void) {
 
     gfx_end_frame();
 
-    // RL hook: publicar el estado del juego en memoria compartida. En modo
-    // --state-sync esta llamada bloquea hasta que el agente envia una accion.
+    // RL hook: tick del subsistema RL. Publica el estado en memoria compartida
+    // (en modo --state-sync la llamada bloquea hasta que el agente envia una
+    // accion) o AGUANTA la accion anterior sin publicar, si el frame skip de
+    // --hold-until-decidable esta activo y este frame no es un punto de decision.
     if (sRLShmName != NULL) {
-        rl_state_publish();
+        rl_state_tick();
     }
 }
 
@@ -395,6 +398,20 @@ int main(int argc, char *argv[]) {
             sRLShmName = argv[++i];
         } else if (strcmp(argv[i], "--state-sync") == 0) {
             sRLSyncMode = 1;
+        } else if (strcmp(argv[i], "--hold-until-decidable") == 0) {
+            gRLHoldUntilDecidable = 1;
+        } else if (strcmp(argv[i], "--max-hold") == 0 && i + 1 < argc) {
+            // Clamp no fatal: un valor absurdo avisa y se recorta, el juego sigue.
+            int n = atoi(argv[++i]);
+            if (n < 1) {
+                fprintf(stderr, "[rl_state] --max-hold %d fuera de rango, se usa 1\n", n);
+                n = 1;
+            } else if (n > 600) {
+                fprintf(stderr, "[rl_state] --max-hold %d fuera de rango, se usa 600\n", n);
+                n = 600;
+            }
+            gRLMaxHold = (uint32_t) n;
+            sRLMaxHoldGiven = 1;
         } else if (strcmp(argv[i], "--spawn-x") == 0 && i + 1 < argc) {
             gSpawnX = spawn_clamp_coord("--spawn-x", (f32) atof(argv[++i]));
             sSpawnHasX = 1;
@@ -411,6 +428,11 @@ int main(int argc, char *argv[]) {
         } else if (strcmp(argv[i], "--enemy") == 0 && i + 1 < argc) {
             enemy_override_parse(argv[++i]);
         }
+    }
+
+    // --max-hold por si solo no hace nada: el hold lo enciende --hold-until-decidable.
+    if (sRLMaxHoldGiven && !gRLHoldUntilDecidable) {
+        fprintf(stderr, "[rl_state] --max-hold no tiene efecto sin --hold-until-decidable\n");
     }
 
     // El override solo se activa con X y Z; Y es opcional (auto-floor)

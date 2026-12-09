@@ -91,6 +91,8 @@ if (strcmp(argv[i], "--level") == 0 && i + 1 < argc) {
 | `--no-render` | flag | `gNoRender = 1` | backend gráfico dummy |
 | `--no-music` | flag | `gNoMusic = 1` | silencia música + jingles (ver §12) |
 | `--enemy TYPE,IDX,X,Y,Z` | lista | `gEnemyOverrides[]` / `gEnemyOverrideCount` | repetible, ≤ 32; X/Y/Z clamp ±32767 (ver §13) |
+| `--hold-until-decidable` | flag | `gRLHoldUntilDecidable = 1` | frame skip; **requiere `--state-sync`**, default OFF (ver §12 del fichero rl-state) |
+| `--max-hold <n>` | `uint32_t` | `gRLMaxHold` | default **12**, clamp 1–600 no fatal; sin el flag anterior no hace nada |
 
 ### `--speed` y el throughput
 
@@ -265,7 +267,7 @@ Scripts disponibles en `.claude/scripts/`:
 | 2026-11-26 | Añadido flag `--no-music` + global `gNoMusic` (silencia música de nivel y jingles, mantiene SFX) → ver §12 | `src/pc/no_music.h` (nuevo), `src/pc/pc_main.c`, `src/audio/external.c` |
 | 2026-11-26 | Añadido flag repetible `--enemy TYPE,IDX,X,Y,Z` (override de posición de enemigos de BoB) → ver §13 | `src/pc/enemy_override.h` + `.c` (nuevos), `src/pc/pc_main.c`, `src/game/macro_special_objects.c`, `src/game/object_list_processor.c` |
 | 2026-12-09 | **Frame skip paso 1** — bump de ABI `RL_STATE_VERSION 3→4` con la feature **APAGADA**: campos `framesHeld`/`publishReason`/`healthMin` (tras `enemies[]`, antes de `actionBits`) + bitmask `RL_PUB_*`; `sizeof` 548→560, `offsetof(actionBits)` 544→556, `offsetof(enemies)` sin mover (96). Lado Python en el mismo commit (`SHM_VERSION = 4`, `SHM_FMT` con `'IIi'`, `_FIELDS`, assert 560, constantes `PUB_*`) → ver §9.6.1 en `sm64-c-expert-rl-state.md` | `src/pc/rl_state.h`, `src/pc/rl_state.c`, `gymnasium_env/envs/sm64_connection.py` |
-| 2026-12-09 | Frame skip paso 2 (`rl_state_tick()`, `rl_hold_reason()`, flags CLI `--hold-until-decidable` / `--max-hold`) **PENDIENTE**: no implementado; §2 no tiene esos args todavía | — |
+| 2026-12-09 | **Frame skip paso 2** — `rl_state_tick()` (nuevo hook del frame, sustituye a `rl_state_publish()`), `rl_hold_reason()`, acumulador de `healthMin`, helpers factorizados `rl_in_level()`/`rl_is_dead()`/`rl_is_star()`, flags `--hold-until-decidable` + `--max-hold` (default 12). **Opt-in: sin flags el comportamiento es idéntico al anterior.** Agua fuera de los decidibles por decisión explícita → ver §12 en `sm64-c-expert-rl-state.md` | `src/pc/rl_state.h`, `src/pc/rl_state.c`, `src/pc/pc_main.c`, `gymnasium_env/envs/sm64_connection.py`, `gymnasium_env/runner.py` |
 
 ---
 

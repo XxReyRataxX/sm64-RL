@@ -146,13 +146,29 @@ class SM64Connection:
 
     def __init__(self, shm_name: str, game_binary: str,
                  extra_args: list = None, timeout: float = 2.0,
-                 startup_timeout: float = 15.0, no_render: bool = True):
+                 startup_timeout: float = 15.0, no_render: bool = True,
+                 hold_until_decidable: bool = False, max_hold: int = 12,
+                 speed: float = 1.0):
         self.shm_name        = shm_name
         self.game_binary     = game_binary
         self.extra_args      = extra_args or []
-        self.timeout         = timeout
         self.startup_timeout = startup_timeout
         self.no_render       = no_render
+        self.hold_until_decidable = hold_until_decidable
+        self.max_hold        = max_hold
+
+        # TIMEOUT DERIVADO DEL FRAME SKIP. Con --hold-until-decidable el juego
+        # puede avanzar hasta `max_hold` frames antes de publicar, asi que el
+        # tiempo entre dos estados ya no es "un frame": es hasta max_hold frames.
+        # A 30 fps nominales ese peor caso dura max_hold/(30*speed) segundos; se
+        # le da un margen x3 y un suelo de 2.0 s (el default historico), para no
+        # dar por colgado un juego que simplemente esta aguantando la accion.
+        # `speed` NO se reenvia al binario desde aqui (viene en extra_args): solo
+        # se usa para este calculo.
+        self.timeout = timeout
+        if hold_until_decidable:
+            worst_case = 3.0 * max(1, max_hold) / (30.0 * max(0.1, speed))
+            self.timeout = max(timeout, 2.0, worst_case)
 
         # Nombres de los objetos POSIX (deben coincidir con los prefijos de
         # src/pc/rl_state.h: RL_SHM_PREFIX / RL_*_SEM_PREFIX).
@@ -196,6 +212,10 @@ class SM64Connection:
         ]
         if self.no_render:
             args.append('--no-render')
+        if self.hold_until_decidable:
+            # El C ignora el hold si no hay --state-sync (lo avisa por stderr);
+            # aqui siempre lo hay, asi que el flag tiene efecto.
+            args += ['--hold-until-decidable', '--max-hold', str(self.max_hold)]
         args += self.extra_args
 
         self._owes_action = False
@@ -343,10 +363,19 @@ class SM64Connection:
                     "El juego murio sin publicar estado "
                     f"(codigo {self._proc.returncode if self._proc else '?'})."
                 ) from None
+            hold_hint = (
+                f" Frame skip ACTIVO (max_hold={self.max_hold}): el juego puede "
+                f"avanzar hasta {self.max_hold} frames antes de publicar, asi que "
+                "un timeout corto puede ser falso positivo — el timeout ya se "
+                "deriva de max_hold y speed, revisa que `speed` sea el real."
+                if self.hold_until_decidable else
+                " El frame skip esta apagado: se espera un estado por frame."
+            )
             raise RuntimeError(
-                f"Timeout de {self.timeout}s esperando estado del juego. "
+                f"Timeout de {self.timeout:.3f}s esperando estado del juego. "
                 "Si el juego sigue vivo, el handshake esta desincronizado: "
                 "¿dos wait_state() seguidos sin send_action() en medio?"
+                + hold_hint
             ) from None
 
         s = read_state(self._buf)

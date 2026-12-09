@@ -149,6 +149,17 @@ extern uint16_t gRLButtons;
 extern int8_t   gRLStickX;
 extern int8_t   gRLStickY;
 
+// --- Configuración del frame skip (hold) -------------------------------------
+// gRLHoldUntilDecidable (--hold-until-decidable): si es 1, el juego NO publica
+// cada frame; mantiene la ultima accion recibida y solo publica cuando
+// rl_hold_reason() devuelve != 0. Default 0 (apagado => comportamiento clasico).
+// Requiere modo --state-sync: sin semaforos el hold se ignora (ver rl_state.c),
+// porque esconderia frames a un lector que hace polling.
+// gRLMaxHold (--max-hold N): tope duro de frames por hold, clamp 1..600.
+// Con 1 el hold nunca aguanta (equivale a publicar cada frame).
+extern int      gRLHoldUntilDecidable;
+extern uint32_t gRLMaxHold;
+
 // Abre/crea la shm `/sm64_state_<name>`. Si sync_mode != 0 abre además los
 // semáforos `/sm64_state_<name>` y `/sm64_action_<name>`. Registra atexit().
 // Devuelve 0 en éxito, -1 en error (el juego sigue corriendo sin export).
@@ -156,7 +167,20 @@ int  rl_state_init(const char *name, int sync_mode);
 
 // Publica el estado actual en la shm. En modo sync: sem_post(state) y luego
 // sem_wait(action), aplicando `actionBits` a los globals gRL*.
+// Publica SIEMPRE, con publishReason = RL_PUB_DISABLED. Se mantiene publica por
+// compatibilidad; el game loop usa rl_state_tick().
 void rl_state_publish(void);
+
+// Hook por frame del game loop (sustituye a rl_state_publish()). Acumula el
+// minimo de health, incrementa el contador del hold y decide: si
+// rl_hold_reason() devuelve 0 AGUANTA (return inmediato, sin tocar los
+// semaforos: 0 sem_post y 0 sem_wait, para que el handshake siga siendo
+// estrictamente alterno); si devuelve != 0 publica con esa razon.
+void rl_state_tick(void);
+
+// Devuelve el bitmask RL_PUB_* de razones para publicar ESTE frame, o 0 para
+// seguir aguantando la accion. Expuesta para poder sondearla/testearla.
+uint32_t rl_hold_reason(void);
 
 // munmap + shm_unlink (+ sem_close/sem_unlink en modo sync). Idempotente.
 void rl_state_shutdown(void);

@@ -136,19 +136,20 @@ commit**.
 
 #### 9.6.1 Metadatos del hold (`framesHeld` / `publishReason` / `healthMin`)
 
-> Añadidos en `RL_STATE_VERSION 4` (2026-12-09), **con la feature de frame skip
-> APAGADA**: el ABI ya los transporta pero el juego sigue publicando **un frame por
-> frame**. Se insertaron **después de `enemies[]` y antes de `actionBits`** justamente
-> para no mover `offsetof(enemies) == 96` y mantener `offsetof(actionBits) == sizeof - 4`.
+> Añadidos en `RL_STATE_VERSION 4` (2026-12-09). Se insertaron **después de `enemies[]`
+> y antes de `actionBits`** justamente para no mover `offsetof(enemies) == 96` y
+> mantener `offsetof(actionBits) == sizeof - 4`. **Sin `--hold-until-decidable` el
+> juego sigue publicando un frame por frame** y estos campos valen `framesHeld = 1`,
+> `publishReason = RL_PUB_DISABLED`, `healthMin = health`.
 
 Describen **cuánto avanzó el juego** desde la publicación anterior y **por qué** se
-publicó este frame. Valores que escribe hoy `rl_state_publish()`:
+publicó este frame. Valores con el frame skip **apagado** (el default):
 
 | Campo | Rama `m != NULL` | Rama `m == NULL` / fuera de nivel |
 |-------|------------------|-----------------------------------|
 | `framesHeld` | `1` | `1` |
 | `publishReason` | `RL_PUB_DISABLED` | `RL_PUB_DISABLED` |
-| `healthMin` | `(int32_t)m->health` | `0` (coherente con `health` de esa rama) |
+| `healthMin` | `= health` | `0` (coherente con `health` de esa rama) |
 
 **Invariante del ABI: `framesHeld >= 1` SIEMPRE.** Python puede dividir por él sin
 comprobar nada (p.ej. para normalizar recompensa por frame). Nunca vale 0, ni durante
@@ -167,12 +168,10 @@ mismo frame (p.ej. `DEAD | MAXHOLD`).
 | `1u << 4` | `RL_PUB_MAXHOLD` | `PUB_MAXHOLD` | se agotó el límite de frames del hold |
 | `1u << 5` | `RL_PUB_DISABLED` | `PUB_DISABLED` | frame skip apagado: se publica cada frame |
 
-Hoy **solo se emite `RL_PUB_DISABLED`**. Los otros cinco bits están reservados y nunca
-se ponen: existen en el ABI para que el paso 2 no vuelva a bumpear la versión.
+Con el frame skip apagado **solo se emite `RL_PUB_DISABLED`**; los otros cinco bits los
+pone `rl_hold_reason()` cuando está encendido (§12).
 
-**Pendiente:** el frame skip propiamente dicho (mantener una acción N frames, con
-`rl_state_tick()` / `rl_hold_reason()` y los flags CLI) está **sin implementar**; se
-documentará en una sección aparte cuando se cierre.
+El frame skip que consume estos campos está implementado: ver **§12**.
 
 `actionBits` se mantiene como último campo **a propósito**: así el lado Python puede
 calcular `ACTIONBITS_OFFSET = SHM_SIZE - 4` sin duplicar el formato, y cualquier bloque
@@ -627,4 +626,201 @@ además no se bufferiza. Misma convención que `rl_state.c`.
 - El lado Java/Python **no pasa todavía** estos flags: hay que añadirlos a
   `extra_args` de `SM64Connection` / a la CLI de `gymnasium_env.runner` y a
   `java/GameLauncher.java` cuando se quiera exponerlo en la UI.
+
+---
+
+## §12 Frame skip (`--hold-until-decidable` / `--max-hold`)
+
+> Añadido 2026-12-09 (paso 2; el paso 1 fue el bump de ABI a `RL_STATE_VERSION 4`,
+> §9.6.1). **Opt-in: sin flags el comportamiento es idéntico al de antes** — un
+> `publish` por frame, `framesHeld == 1`, `publishReason == RL_PUB_DISABLED`.
+> Implementado en `src/pc/rl_state.c` / `.h` (`rl_state_tick()`, `rl_hold_reason()`,
+> `rl_health_min_update()`, helpers `rl_in_level()` / `rl_is_dead()` / `rl_is_star()`)
+> + hook en `src/pc/pc_main.c` y propagación en `gymnasium_env/`.
+
+### 12.1 La idea
+
+En modo `--state-sync` el juego avanza **un frame por cada acción recibida**: a 30 fps
+nominales, el agente decide 30 veces por segundo, y la mayoría de esas decisiones son
+irrelevantes (Mario está en el aire a mitad de salto, en una animación de aterrizaje, en
+una cutscene…). El frame skip hace que el juego **mantenga la última acción recibida**
+durante los frames en que decidir no cambia nada, y publique solo en los **puntos de
+decisión**. Resultado: menos round-trips C↔Python por segundo de juego, sin tocar la
+física.
+
+### 12.2 Flags CLI
+
+| Flag | Tipo | Default | Notas |
+|------|------|---------|-------|
+| `--hold-until-decidable` | flag | **OFF** | enciende el hold. **Requiere `--state-sync`** |
+| `--max-hold <N>` | `int` → `uint32_t` | **12** | tope duro de frames por hold; clamp **1..600** no fatal |
+
+Globals: `int gRLHoldUntilDecidable` y `uint32_t gRLMaxHold`, definidos en
+`rl_state.c` junto al resto de globals del subsistema, `extern` en `rl_state.h`.
+Parseados en `main()` (`pc_main.c`) con `strcmp`/`atoi`, como el resto.
+
+Casos degradados, todos **no fatales** y avisados por `stderr` (recordatorio:
+`pc_main.c` tiene un `#define printf` a secas, §11.6 — los logs usan `fprintf(stderr,…)`):
+
+| Situación | Qué pasa |
+|-----------|----------|
+| `--max-hold` fuera de 1..600 | se recorta y se avisa (`--max-hold N fuera de rango, se usa 1\|600`) |
+| `--max-hold` sin `--hold-until-decidable` | aviso tras el bucle de argv: "no tiene efecto sin --hold-until-decidable" |
+| `--hold-until-decidable` **sin `--state-sync`** | **el hold se IGNORA** (`rl_hold_reason()` devuelve `RL_PUB_DISABLED`), con aviso en `rl_state_init()` |
+| `--max-hold 1` | el hold nunca aguanta: `MAXHOLD` se cumple en el primer frame |
+
+**Por qué el hold exige `--state-sync`:** sin semáforos Python lee por *polling*; aguantar
+frames le **esconde estados** sin que se entere (vería `frame` saltando sin explicación).
+Se prefiere ignorar la feature a degradar los datos en silencio.
+
+### 12.3 `rl_hold_reason()` — la condición completa
+
+Devuelve el bitmask `RL_PUB_*` de razones para publicar este frame, o **`0` = seguir
+aguantando**. Orden de evaluación (importa):
+
+```c
+if (!gRLHoldUntilDecidable || !sSyncMode)  return RL_PUB_DISABLED;   // feature off
+if (!rl_in_level(m))                       return RL_PUB_NOT_IN_LEVEL; // CORTA aqui
+reason = 0;
+if (rl_is_dead(m))                         reason |= RL_PUB_DEAD;
+if (rl_is_star(m))                         reason |= RL_PUB_STAR;
+if (decidable)                             reason |= RL_PUB_DECIDABLE;
+if (sFramesHeld + 1 >= gRLMaxHold)         reason |= RL_PUB_MAXHOLD;
+return reason;
+```
+
+**`NOT_IN_LEVEL` se evalúa PRIMERO y corta.** No es cosmético: fuera del nivel Mario no
+existe (`health = 0`, `action = 0`), así que `rl_is_dead()` devolvería 1 durante los ~169
+frames de carga de BoB (`health < 0x100`) y `publishReason` diría `DEAD` en un episodio
+que ni ha empezado. Además significa que **durante la carga se publica cada frame**, que
+es lo que quiere `wait_for_level()`.
+
+`decidable`:
+
+```c
+group = m->action & ACT_GROUP_MASK;
+decidable = (group == ACT_GROUP_STATIONARY || group == ACT_GROUP_MOVING)
+            && (m->action & ACT_FLAG_AIR) == 0
+            && (m->action & ACT_FLAG_ATTACKING) == 0;
+```
+
+| Término | Por qué |
+|---------|---------|
+| `ACT_GROUP_STATIONARY` (0x00) / `ACT_GROUP_MOVING` (0x40) | Mario en el suelo y en control: aquí el input sí decide |
+| `ACT_GROUP_AIRBORNE` / `CUTSCENE` / `AUTOMATIC` / `OBJECT` fuera | el input apenas altera el resultado; mantener la acción es gratis |
+| **`ACT_GROUP_SUBMERGED` fuera — decisión explícita** | en **Bob-omb Battlefield no hay agua**, que es el único nivel del TFG. Si Mario acabase sumergido, el hold sale por `MAXHOLD` como cualquier otro estado, no se cuelga |
+| `!ACT_FLAG_AIR` (0x800) | hay acciones de grupo STATIONARY/MOVING que ocurren en el aire (p.ej. `ACT_AIR_THROW_LAND`) |
+| `!ACT_FLAG_ATTACKING` (0x800000) | deslizamientos y patadas en curso: no interrumpibles, decidir no sirve |
+
+`MAXHOLD` usa `sFramesHeld + 1` porque el `+1` cuenta el frame en curso: con
+`gRLMaxHold == N` se aguantan **exactamente N frames por acción** en el peor caso.
+
+### 12.4 Helpers factorizados (y por qué)
+
+`rl_in_level()`, `rl_is_dead()` y `rl_is_star()` se extrajeron del cuerpo de
+`rl_state_publish()` y ahora los usan **tanto `publish` como `rl_hold_reason()`**. Los
+sets `sDeathActions[]` / `sStarActions[]` y `action_in_set()` no cambiaron.
+
+El motivo es un bug evitado, no estética: si el hold usara un criterio de "muerto"
+distinto del que publica `isDead`, el juego podría **aguantar la acción justo en el frame
+en que Python espera el fin del episodio**, y el agente vería la muerte hasta `max_hold`
+frames tarde (o nunca, si la acción de muerte termina dentro del hold).
+
+### 12.5 `rl_state_tick()` y la ruta de hold
+
+`pc_main.c` ya **no llama a `rl_state_publish()`** en el hook del frame: llama a
+`rl_state_tick()`.
+
+```
+rl_state_tick():
+    if (sShm == NULL) return;
+    rl_health_min_update();        // acumula en TODOS los frames, publicados o no
+    sFramesHeld++;                 // antes de decidir => al publicar vale >= 1
+    reason = rl_hold_reason();
+    if (reason == 0) return;       // RUTA DE HOLD
+    rl_publish(reason);
+```
+
+**La ruta de hold hace 0 `sem_post` y 0 `sem_wait`.** Es el invariante que mantiene el
+handshake **estrictamente alterno** (§9.4): un `sem_post(state)` por cada acción recibida.
+Si la ruta de hold hiciera un post "informativo", el contador del semáforo se
+desincronizaría y Python acabaría leyendo estados viejos. El controlador
+(`controller_rl.c`) sigue leyendo `gRLButtons` / `gRLStickX` / `gRLStickY`, que **no se
+tocan** durante el hold: por eso la acción se repite sin código extra.
+
+Estructura interna resultante:
+
+| Función | Rol |
+|---------|-----|
+| `static void rl_publish(uint32_t reason)` | el cuerpo de la vieja `rl_state_publish()`: escribe todo, fence, `sem_post` + `sem_wait`. **Siempre** toca los semáforos en modo sync |
+| `void rl_state_publish(void)` | wrapper legacy: fuerza publicación con `RL_PUB_DISABLED`. Se mantiene público por compatibilidad; el game loop no lo usa |
+| `void rl_state_tick(void)` | el hook del frame: publica o aguanta |
+| `uint32_t rl_hold_reason(void)` | pública para poder sondearla/testearla |
+
+Tras cada publicación se resetean `sFramesHeld = 0` y `sHealthMinValid = 0` (el siguiente
+hold empieza de cero y el acumulador se resiembra en el próximo tick).
+
+### 12.6 `healthMin`: la regla de la carga
+
+```c
+rl_health_min_update():
+    if (!rl_in_level(m)) { sHealthMinValid = 0; return; }   // NO acumula fuera del nivel
+    h = m->health;
+    if (!sHealthMinValid) { sHealthMin = h; sHealthMinValid = 1; }  // RESIEMBRA
+    else if (h < sHealthMin) sHealthMin = h;
+```
+
+**Regla, decidida explícitamente:** el acumulador **no acumula mientras `inLevel == 0`** y
+se **resiembra al cruzar `inLevel` de 0 a 1**. Sin esto, el `health = 0` de los ~169
+frames de carga de BoB dejaría `healthMin = 0` en el primer hold del episodio, y cualquier
+recompensa basada en daño vería una muerte que no ocurrió.
+
+Se acumula en **todos** los frames del hold, también en los que no se publican: si no, un
+golpe recibido a mitad de hold y curado antes del final sería invisible para el agente.
+Esa es justamente la razón de que `healthMin` exista como campo aparte de `health`.
+
+### 12.7 Lado Python
+
+`gymnasium_env/envs/sm64_connection.py` — `SM64Connection.__init__` acepta
+`hold_until_decidable=False`, `max_hold=12`, `speed=1.0`, y `launch()` añade
+`--hold-until-decidable --max-hold N` a la línea de comandos cuando procede.
+
+**Timeout derivado** (el cambio que de verdad hacía falta): con el hold activo el tiempo
+entre dos estados ya no es "un frame", es **hasta `max_hold` frames**, así que el
+`step_timeout` de 2.0 s daba falsos positivos de "juego colgado".
+
+```python
+if hold_until_decidable:
+    worst_case  = 3.0 * max(1, max_hold) / (30.0 * max(0.1, speed))
+    self.timeout = max(timeout, 2.0, worst_case)
+```
+
+Margen ×3 sobre el peor caso y suelo de 2.0 s (el default histórico). `speed` **no** se
+reenvía al binario desde aquí (viene en `extra_args`): solo se usa para este cálculo, así
+que si el llamante no lo pasa, el timeout sale más generoso, nunca más corto.
+Valores: `max_hold=12, speed=1.0` → 2.0 s (gana el suelo); `max_hold=60, speed=1.0` → 6.0 s.
+
+El `RuntimeError` de `wait_state()` ahora dice si el frame skip está activo y con qué
+`max_hold`, para que un timeout no se lea como desincronización del handshake cuando en
+realidad el juego solo estaba aguantando.
+
+`gymnasium_env/runner.py` — flags `--hold-until-decidable` y `--max-hold N` (default 12)
+que se propagan a `SM64Connection` junto con `speed=args.speed`; la línea de log de
+arranque muestra `hold=on/off` y el `max_hold`. **`killer.py` no se tocó** (su `step()`
+está vaciado a propósito).
+
+### 12.8 Pendientes conocidos
+
+- **`enemiesDefeated` / snapshot de `enemies[]` durante el hold: NO implementado.** Hoy
+  `enemies[]` es una **foto del frame de publicación**: si un enemigo muere o se aleja a
+  mitad de hold, el agente nunca ve ese estado intermedio, y no hay ningún contador tipo
+  `enemiesDefeated` que lo acumule como hace `healthMin` con el daño. Decisión aplazada
+  a propósito, pendiente de discutir.
+- **`ACT_GROUP_SUBMERGED` fuera de los decidibles por decisión explícita** (no hay agua en
+  BoB). Si el TFG se extendiera a JRB/DDD/WDW hay que revisar §12.3.
+- El lado **Java** no expone todavía estos dos flags en la UI; hay que añadirlos a
+  `java/GameLauncher.java` / `java/LevelSelector.java` cuando se quiera configurar desde
+  el launcher.
+- No hay script de sondeo que mida el ahorro real de round-trips (frames por publicación
+  observados en BoB); queda para la verificación empírica.
 

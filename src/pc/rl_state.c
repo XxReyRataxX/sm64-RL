@@ -50,6 +50,22 @@ uint16_t gRLButtons    = 0;
 int8_t   gRLStickX     = 0;
 int8_t   gRLStickY     = 0;
 
+// Configuracion del frame skip (parseada en pc_main.c, ver rl_state.h).
+int      gRLHoldUntilDecidable = 0;
+uint32_t gRLMaxHold            = 12;
+
+// --- Estado del hold ---------------------------------------------------------
+// sFramesHeld cuenta los frames avanzados desde la publicacion anterior,
+// INCLUIDO el frame actual: rl_state_tick() lo incrementa antes de decidir, asi
+// que en el momento de publicar vale >= 1 siempre (invariante del ABI).
+// sHealthMinValid implementa la regla de la carga: el acumulador NO acumula
+// mientras inLevel == 0 y se RESIEMBRA al cruzar inLevel de 0 a 1, para que el
+// health = 0 de los ~169 frames de carga no contamine el healthMin del primer
+// hold del episodio. Tambien se resiembra despues de cada publicacion.
+static uint32_t sFramesHeld     = 0;
+static int32_t  sHealthMin      = 0;
+static int      sHealthMinValid = 0;
+
 static struct RLStateShm *sShm        = NULL;
 static int    sShmFd                  = -1;
 static sem_t *sStateSem               = SEM_FAILED;
@@ -82,6 +98,32 @@ static int action_in_set(uint32_t actionId, const uint32_t *set, size_t count) {
         }
     }
     return 0;
+}
+
+// --- Predicados derivados (factorizados) -------------------------------------
+// rl_state_publish() y rl_hold_reason() tienen que coincidir EXACTAMENTE en lo
+// que consideran "muerto" o "estrella cogida": si el hold usara otro criterio,
+// el juego podria aguantar la accion justo en el frame en que Python espera el
+// fin del episodio. De ahi que los tres predicados vivan aqui y los usen ambos.
+
+// inLevel: dice si te puedes creer el resto del struct. De los tres terminos,
+// gCurrLevelNum > 0 no filtra nada en la practica (se inicializa a LEVEL_MIN);
+// los que gatean de verdad son action != 0 (ACT_UNINITIALIZED == 0) y marioObj.
+static int rl_in_level(const struct MarioState *m) {
+    return (m != NULL && gCurrLevelNum > 0 && m->action != 0 && m->marioObj != NULL);
+}
+
+static int rl_is_dead(const struct MarioState *m) {
+    const uint32_t actionId = (uint32_t)(m->action & 0x1FF);
+    return ((m->health < 0x100) ||
+            action_in_set(actionId, sDeathActions,
+                          sizeof(sDeathActions) / sizeof(sDeathActions[0])));
+}
+
+static int rl_is_star(const struct MarioState *m) {
+    const uint32_t actionId = (uint32_t)(m->action & 0x1FF);
+    return action_in_set(actionId, sStarActions,
+                         sizeof(sStarActions) / sizeof(sStarActions[0]));
 }
 
 // --- Recoleccion de enemigos --------------------------------------------------
@@ -364,14 +406,49 @@ int rl_state_init(const char *name, int sync_mode) {
 
     fprintf(stderr, "[rl_state] shm %s lista (%zu bytes, sync=%d)\n",
             sShmPath, sizeof(struct RLStateShm), sSyncMode);
+
+    if (gRLHoldUntilDecidable) {
+        if (sSyncMode) {
+            fprintf(stderr, "[rl_state] frame skip activo: hold hasta decidible, max-hold=%u frames\n",
+                    gRLMaxHold);
+        } else {
+            // Sin semaforos Python lee por polling: aguantar frames se los
+            // esconderia en silencio. Se ignora el hold en vez de degradar los datos.
+            fprintf(stderr, "[rl_state] --hold-until-decidable IGNORADO: requiere --state-sync "
+                            "(sin semaforos el lector hace polling y no se le pueden esconder frames)\n");
+        }
+    }
+
     return 0;
 }
 
-void rl_state_publish(void) {
-    if (sShm == NULL) {
+// Acumulador del minimo de health del hold.
+//
+// REGLA DE LA CARGA: no acumula mientras inLevel == 0 y se RESIEMBRA al cruzar
+// inLevel de 0 a 1. Sin esto, el health = 0 de los ~169 frames de carga de
+// Bob-omb Battlefield dejaria healthMin = 0 en el primer hold del episodio y
+// cualquier recompensa basada en daño veria una muerte que no ocurrio.
+static void rl_health_min_update(void) {
+    struct MarioState *m = gMarioState;
+
+    if (!rl_in_level(m)) {
+        sHealthMinValid = 0;   // invalida: el siguiente frame dentro del nivel resiembra
         return;
     }
 
+    const int32_t h = (int32_t)m->health;
+    if (!sHealthMinValid) {
+        sHealthMin      = h;
+        sHealthMinValid = 1;
+    } else if (h < sHealthMin) {
+        sHealthMin = h;
+    }
+}
+
+// Publica el estado con una razon concreta. La parte de semaforos es identica
+// pase lo que pase: esta funcion SIEMPRE hace sem_post(state) + sem_wait(action)
+// en modo sync; la decision de publicar o aguantar la toma rl_state_tick().
+static void rl_publish(uint32_t reason) {
     struct MarioState *m = gMarioState;
 
     sShm->frame = (uint32_t)gGlobalTimer;
@@ -404,33 +481,28 @@ void rl_state_publish(void) {
         sShm->flags = (uint32_t)m->flags;
         sShm->input = (uint32_t)m->input;
 
-        const uint32_t actionId = (uint32_t)(m->action & 0x1FF);
-
         // inLevel se calcula PRIMERO: las demas banderas derivadas dependen de el.
-        const int inLevel = (gCurrLevelNum > 0 && m->action != 0 && m->marioObj != NULL);
+        const int inLevel = rl_in_level(m);
         sShm->inLevel = (uint8_t)inLevel;
 
         // Fuera del nivel Mario no existe (health=0, action=0): un Mario que todavia
         // no ha nacido no esta muerto, ni en el aire, ni cogiendo una estrella. Sin
         // esta guarda, isDead valia 1 durante los ~169 frames de carga y cualquier
         // entorno que empezase el episodio ahi lo terminaba en el primer step.
-        sShm->isDead = (uint8_t)(inLevel &&
-                                 ((m->health < 0x100) ||
-                                  action_in_set(actionId, sDeathActions,
-                                                sizeof(sDeathActions) / sizeof(sDeathActions[0]))));
+        sShm->isDead = (uint8_t)(inLevel && rl_is_dead(m));
 
-        sShm->starCollected = (uint8_t)(inLevel &&
-                                        action_in_set(actionId, sStarActions,
-                                                      sizeof(sStarActions) / sizeof(sStarActions[0])));
+        sShm->starCollected = (uint8_t)(inLevel && rl_is_star(m));
 
         sShm->inAir = (uint8_t)(inLevel && (m->action & ACT_FLAG_AIR) != 0);
 
-        // Frame skip APAGADO: se publica cada frame, asi que el "hold" dura
-        // exactamente 1 frame y el minimo de health del hold es el health actual.
-        // framesHeld >= 1 es un invariante del ABI (ver rl_state.h).
-        sShm->framesHeld    = 1;
-        sShm->publishReason = RL_PUB_DISABLED;
-        sShm->healthMin     = (int32_t)m->health;
+        // Metadatos del hold. framesHeld >= 1 es un invariante del ABI: lo
+        // garantiza rl_state_tick(), que incrementa el contador ANTES de decidir.
+        // Con el frame skip apagado se publica cada frame => vale 1 siempre.
+        // healthMin usa el acumulador si esta sembrado; si no (primer frame tras
+        // la carga), el health actual, que es lo mismo para un hold de 1 frame.
+        sShm->framesHeld    = (sFramesHeld > 0) ? sFramesHeld : 1u;
+        sShm->publishReason = reason;
+        sShm->healthMin     = sHealthMinValid ? sHealthMin : (int32_t)m->health;
 
         // Mismo contrato que las demas banderas derivadas: fuera del nivel los
         // objetos no existen (o son los del area anterior a medio descargar), asi
@@ -447,11 +519,16 @@ void rl_state_publish(void) {
         memset(sShm->enemies, 0, sizeof(sShm->enemies));
 
         // Coherente con el resto de campos de esta rama: sin Mario, health vale 0
-        // y healthMin tambien. framesHeld se mantiene en 1 (invariante >= 1).
-        sShm->framesHeld    = 1;
-        sShm->publishReason = RL_PUB_DISABLED;
+        // y healthMin tambien. framesHeld respeta el invariante >= 1.
+        sShm->framesHeld    = (sFramesHeld > 0) ? sFramesHeld : 1u;
+        sShm->publishReason = reason;
         sShm->healthMin     = 0;
     }
+
+    // Hold consumido: el siguiente empieza de cero y el acumulador de health se
+    // resiembra en el proximo tick con el health de ese frame.
+    sFramesHeld     = 0;
+    sHealthMinValid = 0;
 
     // Asegura que todas las escrituras del estado sean visibles antes del post.
     RL_FENCE();
@@ -480,6 +557,104 @@ void rl_state_publish(void) {
         gRLStickX     = RL_ACTION_STICK_X(gRLActionBits);
         gRLStickY     = RL_ACTION_STICK_Y(gRLActionBits);
     }
+}
+
+void rl_state_publish(void) {
+    if (sShm == NULL) {
+        return;
+    }
+    if (sFramesHeld == 0) {
+        rl_health_min_update();
+        sFramesHeld = 1;
+    }
+    rl_publish(RL_PUB_DISABLED);
+}
+
+uint32_t rl_hold_reason(void) {
+    // Feature apagada, o encendida sin semaforos: se publica cada frame. El
+    // segundo caso importa — sin --state-sync un lector hace polling y
+    // aguantar frames se los esconderia sin que se enterase (el aviso lo da
+    // rl_state_init()).
+    if (!gRLHoldUntilDecidable || !sSyncMode) {
+        return RL_PUB_DISABLED;
+    }
+
+    struct MarioState *m = gMarioState;
+
+    // NOT_IN_LEVEL se evalua PRIMERO y corta: fuera del nivel Mario no existe
+    // (health = 0, action = 0) y los otros predicados no significan nada. Si se
+    // evaluase despues, health < 0x100 marcaria DEAD durante toda la carga.
+    if (!rl_in_level(m)) {
+        return RL_PUB_NOT_IN_LEVEL;
+    }
+
+    uint32_t reason = 0;
+
+    if (rl_is_dead(m)) {
+        reason |= RL_PUB_DEAD;
+    }
+    if (rl_is_star(m)) {
+        reason |= RL_PUB_STAR;
+    }
+
+    // Decidible: Mario esta en el suelo y en control, es decir en los grupos de
+    // acciones STATIONARY o MOVING, sin ACT_FLAG_AIR y sin ACT_FLAG_ATTACKING.
+    //   - ACT_GROUP_AIRBORNE / CUTSCENE / AUTOMATIC / OBJECT: el input apenas
+    //     cambia el resultado, mantener la accion es gratis.
+    //   - ACT_GROUP_SUBMERGED queda FUERA por decision explicita: en Bob-omb
+    //     Battlefield (el unico nivel del TFG) no hay agua. Si Mario acabase
+    //     sumergido, el hold sale por maxHold como cualquier otro estado.
+    //   - ACT_FLAG_AIR filtra las acciones de grupo STATIONARY/MOVING que se
+    //     ejecutan en el aire (p.ej. ACT_AIR_THROW_LAND).
+    //   - ACT_FLAG_ATTACKING filtra los deslizamientos y patadas en curso, que
+    //     no son interrumpibles y donde decidir tampoco sirve de nada.
+    const uint32_t group = (uint32_t)(m->action & ACT_GROUP_MASK);
+    const int decidable = (group == (uint32_t)ACT_GROUP_STATIONARY ||
+                           group == (uint32_t)ACT_GROUP_MOVING)
+                          && (m->action & ACT_FLAG_AIR) == 0
+                          && (m->action & ACT_FLAG_ATTACKING) == 0;
+    if (decidable) {
+        reason |= RL_PUB_DECIDABLE;
+    }
+
+    // sFramesHeld ya incluye el frame actual cuando llamamos desde el tick, pero
+    // esta funcion puede llamarse tambien antes de incrementarlo: el "+ 1"
+    // cuenta el frame en curso. Con gRLMaxHold == 1 esto es cierto siempre.
+    if (sFramesHeld + 1 >= gRLMaxHold) {
+        reason |= RL_PUB_MAXHOLD;
+    }
+
+    return reason;
+}
+
+void rl_state_tick(void) {
+    if (sShm == NULL) {
+        return;
+    }
+
+    // El minimo de health se acumula en TODOS los frames del hold, tambien en
+    // los que no se publican: si no, un golpe recibido a mitad de hold y curado
+    // antes del final seria invisible para el agente.
+    rl_health_min_update();
+
+    // Se incrementa ANTES de decidir, de modo que al publicar valga >= 1.
+    // Importa para el calculo de MAXHOLD: con gRLMaxHold == N se aguantan
+    // exactamente N frames por accion.
+    if (sFramesHeld < 0xFFFFFFFFu) {
+        sFramesHeld++;
+    }
+
+    const uint32_t reason = rl_hold_reason();
+
+    // RUTA DE HOLD: return inmediato. Ni un sem_post ni un sem_wait, para que el
+    // handshake con Python siga siendo estrictamente alterno (un post por cada
+    // accion recibida). El controlador sigue leyendo gRLButtons/gRLStick*, que no
+    // se han tocado: la ultima accion recibida se repite este frame.
+    if (reason == 0) {
+        return;
+    }
+
+    rl_publish(reason);
 }
 
 void rl_state_shutdown(void) {
