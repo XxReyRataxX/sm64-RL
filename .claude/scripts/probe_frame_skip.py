@@ -8,9 +8,12 @@ con `frame`, `dframe`, `framesHeld`, `action` y `publishReason` descodificado.
 Para que vale: comprobar los tres criterios del frame skip sin lanzar el
 entrenamiento entero.
 
-  1. Un salto produce UNA SOLA publicacion, con framesHeld de ~15-25 frames, y
+  1. Un salto produce UNA SOLA publicacion, con framesHeld en el rango 15-30, y
      la `action` devuelta es de suelo (no ACT_JUMP): el agente no vuelve a
-     decidir hasta aterrizar.
+     decidir hasta aterrizar. Desglose medido por tipo de salto:
+         salto simple (ACT_JUMP)        -> framesHeld ~= 22
+         doble salto  (ACT_DOUBLE_JUMP) -> framesHeld ~= 27  (sube mas alto)
+     Los dos valores son CORRECTOS y reproducibles; el 27 no es una anomalia.
   2. INVARIANTE dframe == framesHeld en TODOS los tics. Si falla, hay frames
      avanzando sin contabilizarse (el bug que mataria cualquier recompensa
      normalizada por frame).
@@ -22,9 +25,28 @@ buttonDown)`, asi que A solo cuenta en la TRANSICION de suelto a pulsado. Con A
 mantenido fijo Mario salta una vez y luego nada mas, lo que haria parecer roto
 el frame skip cuando lo roto seria el sondeo. De ahi que se alterne A / neutro.
 
+Casos limite (paso 4). Se montan con --input y --extra-arg, sin presets magicos:
+
+    # poste / ACT_GROUP_AUTOMATIC: cae encima de un arbol de BoB y lo agarra.
+    # Mario agarrado NO sale solo del estado => tiene que salir por MAXHOLD.
+    probe_frame_skip.py --render --input neutral --max-hold 30 --ticks 25 \
+        --extra-arg --spawn-x --extra-arg -4268 \
+        --extra-arg --spawn-y --extra-arg 1500 \
+        --extra-arg --spawn-z --extra-arg 4768
+
+    # --spawn-y sin suelo: Mario flota en ACT_IDLE (decidible => 1 frame/tic)
+    probe_frame_skip.py --input neutral --extra-arg --spawn-x --extra-arg 20000 \
+        --extra-arg --spawn-y --extra-arg 1000 --extra-arg --spawn-z --extra-arg 20000
+
+    # muerte: monton de bob-ombs encima del spawn, Mario quieto
+    probe_frame_skip.py --input neutral --ticks 400 \
+        --extra-arg --enemy --extra-arg bobomb,0,-6558,auto,6464 ...
+
 Uso:
     python3 .claude/scripts/probe_frame_skip.py [--max-hold 60] [--ticks 40]
-                                                [--speed 20] [--star 1]
+                                                [--speed 20] [--star 1] [--render]
+                                                [--input jump-alt|neutral|forward]
+                                                [--extra-arg X ...]
 """
 
 import argparse
@@ -93,6 +115,24 @@ _GROUND_ACTIONS = {
     0x078: 'ACT_BACKFLIP_LAND',
 }
 
+# Acciones de ACT_GROUP_AUTOMATIC (5 << 6): NO son decidibles y varias de ellas
+# NO terminan solas (el poste es el caso critico: solo se sale con input).
+_AUTO_ACTIONS = {
+    0x140: 'ACT_HOLDING_POLE',
+    0x141: 'ACT_GRAB_POLE_SLOW',
+    0x142: 'ACT_GRAB_POLE_FAST',
+    0x143: 'ACT_CLIMBING_POLE',
+    0x144: 'ACT_TOP_OF_POLE_TRANSITION',
+    0x145: 'ACT_TOP_OF_POLE',
+    0x14B: 'ACT_LEDGE_GRAB',
+    0x14C: 'ACT_LEDGE_CLIMB_SLOW_1',
+    0x150: 'ACT_LEDGE_CLIMB_DOWN',
+    0x151: 'ACT_LEDGE_CLIMB_FAST',
+    0x152: 'ACT_GRABBED',
+    0x153: 'ACT_IN_CANNON',
+    0x154: 'ACT_TORNADO_TWIRLING',
+}
+
 _AIR_ACTIONS = {
     0x080: 'ACT_JUMP',
     0x081: 'ACT_DOUBLE_JUMP',
@@ -121,6 +161,8 @@ def act_name(action: int) -> str:
         return _GROUND_ACTIONS[aid]
     if aid in _AIR_ACTIONS:
         return _AIR_ACTIONS[aid]
+    if aid in _AUTO_ACTIONS:
+        return _AUTO_ACTIONS[aid]
     return f'act_id=0x{aid:03X}'
 
 
@@ -137,6 +179,22 @@ def main() -> int:
                     help='publicaciones a registrar tras cargar el nivel')
     ap.add_argument('--no-hold', action='store_true',
                     help='no pasar --hold-until-decidable (baseline)')
+    ap.add_argument('--render', action='store_true',
+                    help='abre la ventana del juego (por defecto headless)')
+    ap.add_argument('--step-timeout', type=float, default=2.0,
+                    help='suelo del timeout por publicacion. OJO con --render: '
+                         'el timeout derivado usa los 30 fps NOMINALES, y un '
+                         'render lento (WSLg) tarda mas que eso por frame')
+    ap.add_argument('--input', default='jump-alt',
+                    choices=['jump-alt', 'neutral', 'forward'],
+                    help='patron de input: jump-alt alterna A/neutro (default), '
+                         'neutral no pulsa nada, forward mantiene el stick arriba')
+    ap.add_argument('--extra-arg', action='append', default=[], dest='extra_arg',
+                    help='argumento crudo extra para el binario (repetible); '
+                         'para --spawn-*, --enemy, etc.')
+    ap.add_argument('--stop-on', default='',
+                    help='corta el bucle en el primer tic cuyo publishReason '
+                         'contenga este bit: DEAD|STAR|NOT_IN_LEVEL')
     args = ap.parse_args()
 
     extra = [
@@ -147,15 +205,17 @@ def main() -> int:
     ]
     if not args.no_hold:
         extra += ['--hold-until-decidable', '--max-hold', str(args.max_hold)]
+    extra += args.extra_arg
 
     conn = SM64Connection(
         shm_name=args.shm_name,
         game_binary=args.binary,
         extra_args=extra,
-        no_render=True,
+        no_render=not args.render,
         hold_until_decidable=not args.no_hold,
         max_hold=args.max_hold,
         speed=float(args.speed),
+        timeout=args.step_timeout,
     )
 
     print(f'[probe] binario={args.binary} extra={" ".join(extra)}')
@@ -163,6 +223,10 @@ def main() -> int:
 
     neutral = encode_action()
     jump = encode_action(jump=1)
+    forward = encode_action(stick=1)
+
+    stop_bit = {'DEAD': PUB_DEAD, 'STAR': PUB_STAR,
+                'NOT_IN_LEVEL': PUB_NOT_IN_LEVEL}.get(args.stop_on.upper(), 0)
 
     rows = []
     # El finally no es opcional: sin close() se queda vivo el proceso del juego
@@ -174,14 +238,20 @@ def main() -> int:
               f'(frame={s["frame"]}, action=0x{s["action"]:08X})')
         print()
         print(f'{"tic":>4} {"frame":>7} {"dframe":>6} {"held":>4} {"in":>7} '
-              f'{"action":>10} {"air":>3}  {"act_name":<26} publishReason')
-        print('-' * 110)
+              f'{"hp":>5} {"hpMin":>5} {"posY":>9} '
+              f'{"action":>10} {"air":>3}  {"act_name":<24} publishReason')
+        print('-' * 140)
 
         prev_frame = s['frame']
         for tic in range(args.ticks):
-            # Alternar A / neutro: buttonPressed solo se activa en la
+            # jump-alt ALTERNA A / neutro: buttonPressed solo se activa en la
             # transicion, con A fijo Mario saltaria una sola vez.
-            bits = jump if tic % 2 == 0 else neutral
+            if args.input == 'neutral':
+                bits = neutral
+            elif args.input == 'forward':
+                bits = forward
+            else:
+                bits = jump if tic % 2 == 0 else neutral
             conn.send_action(bits)
             s = conn.wait_state()
 
@@ -191,12 +261,21 @@ def main() -> int:
                 'tic': tic, 'frame': s['frame'], 'dframe': dframe,
                 'held': s['framesHeld'], 'action': s['action'],
                 'reason': s['publishReason'], 'inLevel': s['inLevel'],
+                'health': s['health'], 'healthMin': s['healthMin'],
+                'posY': s['pos1'], 'isDead': s['isDead'],
             })
             print(f'{tic:>4} {s["frame"]:>7} {dframe:>6} {s["framesHeld"]:>4} '
                   f'{"IN" if s["inLevel"] else "out":>7} '
+                  f'0x{s["health"]:04X} 0x{s["healthMin"]:04X} '
+                  f'{s["pos1"]:>9.1f} '
                   f'0x{s["action"]:08X} '
                   f'{"AIR" if s["action"] & ACT_FLAG_AIR else "-":>3}  '
-                  f'{act_name(s["action"]):<26} {pub_names(s["publishReason"])}')
+                  f'{act_name(s["action"]):<24} {pub_names(s["publishReason"])}')
+
+            if stop_bit and (s['publishReason'] & stop_bit):
+                print(f'[probe] corte: publishReason trae {args.stop_on.upper()} '
+                      f'en el tic {tic}')
+                break
     finally:
         conn.close()
 
@@ -218,6 +297,15 @@ def main() -> int:
               f'framesHeld={r["held"]}')
     if rows:
         maxhold_hits = [r['held'] for r in rows if r['reason'] & PUB_MAXHOLD]
+        for bit, name in ((PUB_DEAD, 'DEAD'), (PUB_STAR, 'STAR'),
+                          (PUB_NOT_IN_LEVEL, 'NOT_IN_LEVEL')):
+            hits = [r for r in rows if r['reason'] & bit]
+            if hits:
+                r = hits[0]
+                print(f'    primer {name}: tic {r["tic"]} frame={r["frame"]} '
+                      f'framesHeld={r["held"]} health=0x{r["health"]:04X} '
+                      f'healthMin=0x{r["healthMin"]:04X} '
+                      f'action=0x{r["action"]:08X} ({len(hits)} tics en total)')
         print(f'[3] tics que salieron por MAXHOLD: {len(maxhold_hits)}'
               + (f'  framesHeld observados: {sorted(set(maxhold_hits))}'
                  if maxhold_hits else ''))

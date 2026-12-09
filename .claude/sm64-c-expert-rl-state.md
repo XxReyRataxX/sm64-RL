@@ -858,10 +858,21 @@ Resultados medidos (2026-12-09, headless, `--speed 20`, nivel cargado en **169 f
 
 | Config | Observado |
 |--------|-----------|
-| `--max-hold 60` | Un salto = **UNA** publicación de `framesHeld = 22` (`ACT_JUMP_LAND`); doble salto = **27** (`ACT_DOUBLE_JUMP_LAND`). **0/30 publicaciones con `ACT_FLAG_AIR`**: el agente nunca decide en el aire. Ningún `MAXHOLD` (el salto acaba antes de 60) |
+| `--max-hold 60` | Un salto = **UNA** publicación. **0/30 publicaciones con `ACT_FLAG_AIR`**: el agente nunca decide en el aire. Ningún `MAXHOLD` (el salto acaba antes de 60) |
 | `--max-hold 5` | 14/16 tics salen por `MAXHOLD` con `framesHeld` **exactamente 5** (nunca 4) |
 | `--max-hold 1` | `framesHeld == 1` en el 100% de los tics, una publicación por frame, `Δframe == 1` |
 | `--no-hold` | idéntico al anterior frame a frame, solo cambia `publishReason`: `DISABLED` en vez de `MAXHOLD` |
+
+**Rango esperado de `framesHeld` para un salto: 15-30**, con este desglose por tipo de
+salto (los dos valores son **correctos y reproducibles**, el 27 no es una anomalía):
+
+| Salto | `action` publicada | `framesHeld` |
+|-------|--------------------|--------------|
+| simple (`ACT_JUMP`) | `ACT_JUMP_LAND` (0x04000470) | **22** |
+| doble (`ACT_DOUBLE_JUMP`) | `ACT_DOUBLE_JUMP_LAND` (0x04000472) | **27** (sube más alto, tarda más en caer) |
+
+El rango inicial que se estimó (15-25) era el del salto simple y dejaba fuera el doble
+salto; se amplió a 15-30 en el script y aquí.
 
 **Invariante `Δframe == framesHeld`: OK en el 100% de los tics** de las cuatro pasadas.
 Es la comprobación que detectaría frames avanzando sin contabilizarse.
@@ -875,6 +886,97 @@ Dos lecturas no obvias del log:
 - **`DECIDABLE|MAXHOLD` simultáneos** aparecen cuando el frame en que Mario toca suelo es
   justo el que agota el tope. Confirma que `publishReason` es un bitmask y no un enum.
 
-El `framesHeld = 27` del doble salto queda **por encima del rango 15-25 que se esperaba**:
-el doble salto es más alto y tarda más en caer. Dato real, no se ajustó el criterio.
+### 12.10 Casos límite sondeados (paso 4, con render)
+
+Mismo script, con `--render` (funciona en WSLg, `DISPLAY=:0`) y los casos montados con
+`--input neutral` + `--extra-arg`. **Ojo con argparse: los extras hay que pasarlos con
+`=`** (`--extra-arg=--spawn-x --extra-arg=-4268`), si no se los come como opciones propias.
+
+#### Poste / `ACT_GROUP_AUTOMATIC` — el test de la salida de emergencia ✅
+
+Mario cae encima de un árbol de BoB (`special_bubble_tree` @ `(-4268, 0, 4768)`,
+de `levels/bob/areas/1/collision.inc.c`) y lo agarra:
+
+```bash
+probe_frame_skip.py --render --input neutral --max-hold 30 --ticks 12 --speed 1 \
+  --step-timeout 30 --extra-arg=--spawn-x --extra-arg=-4268 \
+  --extra-arg=--spawn-y --extra-arg=1500 --extra-arg=--spawn-z --extra-arg=4768
+```
+```
+ tic   frame dframe held      in    hp hpMin   posY     action     act_name          publishReason
+   0     230     30   30      IN 0x0880 0x0880  400.0 0x08100340  ACT_HOLDING_POLE   MAXHOLD
+   1     260     30   30      IN 0x0880 0x0880  400.0 0x08100340  ACT_HOLDING_POLE   MAXHOLD
+   ... los 12 tics idénticos, framesHeld == 30 clavado
+```
+
+`ACT_HOLDING_POLE = 0x08100340` → grupo `0x140 = ACT_GROUP_AUTOMATIC`, **no decidible y
+no termina solo**: sin la salida por `MAXHOLD` el episodio se colgaría para siempre.
+Sale por `MAXHOLD` cada 30 frames exactos, `Δframe == framesHeld` siempre, **el episodio
+no se cuelga**. Es el test que valida la salida de emergencia.
+
+#### Muerte ✅ (verificada en LLL, no en BoB — ver nota)
+
+```bash
+probe_frame_skip.py --render --input neutral --max-hold 30 --speed 2 --step-timeout 60 \
+  --stop-on DEAD --level 22 --extra-arg=--spawn-x --extra-arg=0 --extra-arg=--spawn-z --extra-arg=0
+```
+```
+   0     201     30   30      IN 0x0880 0x0880    -0.0 0x00001333  (entrada nivel)  MAXHOLD
+   1     212     11   11      IN 0x0880 0x0880    -0.0 0x0C400201  ACT_IDLE         DECIDABLE
+   2     242     30   30      IN 0x0580 0x0580  1128.0 0x010208B7  (burning fall)   MAXHOLD
+   3     272     30   30      IN 0x0400 0x0400   388.0 0x010208B7  (burning fall)   MAXHOLD
+   4     302     30   30      IN 0x0280 0x0280  1036.0 0x010208B7  (burning fall)   MAXHOLD
+   5     328     26   26      IN 0x00FF 0x00FF   456.0 0x010208B7  (burning fall)   DEAD
+```
+
+**La muerte NO queda escondida detrás del hold:** el tic 5 publica con `framesHeld = 26`,
+**no 30** — el hold se corta en el frame exacto en que `health` cruza por debajo de
+`0x100`, en vez de esperar al tope. Reproducible bit a bit con y sin render.
+
+**Nota honesta: el caso se montó en Lethal Lava Land (`--level 22`), no en BoB.** En BoB
+**no se consiguió** provocar una muerte con input scripteado; lo intentado y medido:
+
+| Intento en BoB | Resultado |
+|----------------|-----------|
+| 20000 unidades de caída (`--spawn-y 20000`) | daño de caída `0x880 → 0x480` (4 segmentos). **No mata**, y la vida se regenera estando quieto |
+| 4 bob-ombs a ~400 u, Mario quieto, 1200 frames | **una** explosión: `0x880 → 0x680`, luego regeneración. No vuelven a aparecer |
+| 12 bob-ombs en anillo de 260 u | ninguna explosión en 900 frames (probablemente estallan durante la carga) |
+| caída de 20000 + anillo de 12 bob-ombs a 500-940 u | solo el daño de la caída; las bob-ombs no llegan a un Mario inmóvil |
+
+El predicado de muerte es **independiente del nivel** (`rl_is_dead()` mira
+`health < 0x100` y el set `sDeathActions`), así que la verificación en LLL vale para el
+mecanismo; lo que no se ha podido hacer es una muerte reproducible en BoB sin agente.
+
+#### Estrella ❌ no verificada empíricamente
+
+**No es viable sin un agente entrenado.** Las seis estrellas de BoB exigen derrotar a King
+Bob-omb, ganar una carrera, usar el cañón o encontrar 8 monedas rojas: nada de eso se
+alcanza alternando A y neutro. Se deja **explícitamente sin verificar** en vez de montar
+un test que no probaría nada. Lo que sí se puede afirmar por lectura de código: `STAR`
+recorre **exactamente el mismo camino** que `DEAD` en `rl_hold_reason()` (mismo
+`action_in_set()` sobre otro set, mismo OR, misma posición en la condición), y `DEAD` está
+medido cortando el hold en el frame exacto.
+
+#### `--spawn-y` sin suelo ✅
+
+```bash
+probe_frame_skip.py --render --input neutral --max-hold 30 --ticks 10 --speed 1 \
+  --step-timeout 30 --extra-arg=--spawn-x --extra-arg=20000 \
+  --extra-arg=--spawn-y --extra-arg=1000 --extra-arg=--spawn-z --extra-arg=20000
+```
+
+Los 10 tics: `ACT_IDLE` (0x0C400201), `posY = 1000.0` fijo, `framesHeld = 1`,
+`publishReason = DECIDABLE`. El frame skip **no agrava ni esconde** el caso documentado en
+§11.5: Mario flota quieto y, al ser un estado decidible, se publica cada frame igual que
+sin frame skip. Sigue siendo un estado inútil para el agente, pero perfectamente visible.
+
+#### Trampa encontrada: `--render` y el timeout derivado
+
+Con render el timeout derivado (que usa los **30 fps nominales**) es **optimista**: la
+primera pasada del poste con `--render --speed 5` reventó en el tic 1 con
+`RuntimeError: Timeout de 2.000s` y el log del juego lleno de `Dropping frame`. Render por
+WSLg va muy por debajo de 30 fps × speed, así que 30 frames de hold tardan más de 2 s de
+reloj. Por eso el script tiene `--step-timeout` (default 2.0): **con `--render` hay que
+subirlo** (se usó 30-60 s). No es un fallo del frame skip, es que el peor caso real depende
+del render, que el cálculo no modela.
 
