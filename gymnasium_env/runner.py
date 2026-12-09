@@ -280,6 +280,10 @@ def run_connect(idx: int, args: argparse.Namespace, stop: threading.Event) -> No
         extra_args=extra,
         no_render=not args.render,
         timeout=args.step_timeout,
+        hold_until_decidable=getattr(args, 'hold_until_decidable', False),
+        max_hold=getattr(args, 'max_hold', 12),
+        air_hold=getattr(args, 'air_hold', 4),
+        speed=args.speed,
     )
 
     # El finally no es opcional: sin el close() se queda vivo el proceso del
@@ -390,6 +394,20 @@ def build_parser() -> argparse.ArgumentParser:
                    help='segundos de espera por frame antes de dar el juego '
                         'por colgado')
 
+    # Frame skip — se reenvian al binario; sin --hold-until-decidable el juego
+    # publica un estado por frame, igual que antes de que existiera el flag.
+    p.add_argument('--hold-until-decidable', action='store_true',
+                   help='el juego mantiene la accion y solo publica cuando Mario '
+                        'esta en un punto de decision (o se agota --max-hold)')
+    p.add_argument('--max-hold', type=int, default=12,
+                   help='tope de frames que se mantiene una accion con '
+                        '--hold-until-decidable (clamp 1..600 en el binario)')
+    p.add_argument('--air-hold', type=int, default=4,
+                   help='hueco de decision en el aire: publica cada N frames de '
+                        'vuelo para que el agente pueda hacer dive / ground pound / '
+                        'patada aerea. 0 = desactivado (aguantar hasta aterrizar). '
+                        'Solo tiene efecto con --hold-until-decidable')
+
     # Spawn overrides — todos opcionales; sin --spawn-mode se mantiene el warp
     # por defecto del juego. Ver `spawn_args_for()` para el reparto.
     p.add_argument('--spawn-mode', default='default',
@@ -483,7 +501,9 @@ def main(argv: list[str] | None = None) -> int:
 
     log(f'[runner] algo={args.algo} instancias={args.instances} '
         f'modo={args.mode} nivel={args.level} estrella={args.star} '
-        f'speed={args.speed:.1f}× render={args.render}')
+        f'speed={args.speed:.1f}× render={args.render} '
+        f'hold={"on" if args.hold_until_decidable else "off"}'
+        f'{f" max_hold={args.max_hold} air_hold={args.air_hold}" if args.hold_until_decidable else ""}')
     emit('start', instances=args.instances, algo=args.algo, mode=args.mode,
          shm_prefix=args.shm_prefix)
 

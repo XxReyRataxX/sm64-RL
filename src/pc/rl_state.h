@@ -20,7 +20,7 @@
 #include <stdint.h>
 
 #define RL_STATE_MAGIC   0x534D3634u  // 'S','M','6','4'
-#define RL_STATE_VERSION 3u
+#define RL_STATE_VERSION 4u
 
 // Nombres de los objetos POSIX (se les concatena el <name> pasado por CLI).
 #define RL_SHM_PREFIX        "/sm64_state_"
@@ -99,6 +99,18 @@ struct RLStateShm {
     uint32_t numEnemies;
     struct RLEnemy enemies[RL_MAX_ENEMIES];
 
+    // --- Metadatos del frame skip (hold) ---
+    // Describen CUANTO avanzo el juego y POR QUE se publico este frame. Con la
+    // feature apagada el juego publica cada frame: framesHeld = 1,
+    // publishReason = RL_PUB_DISABLED y healthMin = health del frame actual.
+    // Guardados por inLevel igual que el resto de derivados: fuera del nivel
+    // healthMin vale 0 (espejo honesto de health, que tambien vale 0).
+    // INVARIANTE: framesHeld >= 1 SIEMPRE. Python puede dividir por el sin
+    // comprobar nada.
+    uint32_t framesHeld;     // frames avanzados desde la publicacion anterior
+    uint32_t publishReason;  // bitmask RL_PUB_*: por que se publico ESTE frame
+    int32_t  healthMin;      // minimo de `health` visto durante el hold
+
     // --- Sincronización para step(): Python escribe aquí ---
     // Se mantiene como ULTIMO campo del struct a proposito: es el unico campo
     // que escribe Python, y asi ACTIONBITS_OFFSET == sizeof(struct) - 4.
@@ -112,6 +124,19 @@ struct RLStateShm {
 //   bits 16..23 : stick_x  como int8  (-80..80)
 //   bits 24..31 : stick_y  como int8  (-80..80)
 // -----------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
+// Bitmask de `publishReason`: por que el juego dejo de mantener la accion y
+// publico este frame. Es un bitmask, no un enum: varias razones pueden darse en
+// el mismo frame (p.ej. DEAD + MAXHOLD).
+// -----------------------------------------------------------------------------
+#define RL_PUB_DECIDABLE    (1u << 0)  // Mario esta en un estado en que decidir importa
+#define RL_PUB_DEAD         (1u << 1)  // isDead paso a 1 durante el hold
+#define RL_PUB_STAR         (1u << 2)  // starCollected paso a 1 durante el hold
+#define RL_PUB_NOT_IN_LEVEL (1u << 3)  // inLevel paso a 0 (carga / salida de area)
+#define RL_PUB_MAXHOLD      (1u << 4)  // se agoto el limite de frames del hold
+#define RL_PUB_DISABLED     (1u << 5)  // frame skip apagado: se publica cada frame
+#define RL_PUB_AIR_GAP      (1u << 6)  // hueco de decision en el aire (--air-hold N)
+
 #define RL_ACTION_BUTTONS(bits) ((uint16_t)((bits) & 0xFFFFu))
 #define RL_ACTION_STICK_X(bits) ((int8_t)(((bits) >> 16) & 0xFFu))
 #define RL_ACTION_STICK_Y(bits) ((int8_t)(((bits) >> 24) & 0xFFu))
@@ -125,6 +150,25 @@ extern uint16_t gRLButtons;
 extern int8_t   gRLStickX;
 extern int8_t   gRLStickY;
 
+// --- Configuración del frame skip (hold) -------------------------------------
+// gRLHoldUntilDecidable (--hold-until-decidable): si es 1, el juego NO publica
+// cada frame; mantiene la ultima accion recibida y solo publica cuando
+// rl_hold_reason() devuelve != 0. Default 0 (apagado => comportamiento clasico).
+// Requiere modo --state-sync: sin semaforos el hold se ignora (ver rl_state.c),
+// porque esconderia frames a un lector que hace polling.
+// gRLMaxHold (--max-hold N): tope duro de frames por hold, clamp 1..600.
+// Con 1 el hold nunca aguanta (equivale a publicar cada frame).
+// gRLAirHold (--air-hold N): "hueco de decision en el aire". Mientras Mario
+// este en un estado aereo (ACT_FLAG_AIR) y no decidible, se publica cada N
+// frames en vez de aguantar hasta aterrizar, para que el agente pueda ejecutar
+// dive / ground pound / patada aerea (B / Z / A durante ACT_JUMP). Default 4.
+// Con 0 el hueco queda DESACTIVADO (se aguanta hasta aterrizar, comportamiento
+// anterior). Clamp 0..600. Si --air-hold > --max-hold gana el mas restrictivo
+// (maxHold), porque ambos terminos se OR-ean en rl_hold_reason().
+extern int      gRLHoldUntilDecidable;
+extern uint32_t gRLMaxHold;
+extern uint32_t gRLAirHold;
+
 // Abre/crea la shm `/sm64_state_<name>`. Si sync_mode != 0 abre además los
 // semáforos `/sm64_state_<name>` y `/sm64_action_<name>`. Registra atexit().
 // Devuelve 0 en éxito, -1 en error (el juego sigue corriendo sin export).
@@ -132,7 +176,24 @@ int  rl_state_init(const char *name, int sync_mode);
 
 // Publica el estado actual en la shm. En modo sync: sem_post(state) y luego
 // sem_wait(action), aplicando `actionBits` a los globals gRL*.
+// Publica SIEMPRE, con publishReason = RL_PUB_DISABLED. Se mantiene publica por
+// compatibilidad; el game loop usa rl_state_tick().
 void rl_state_publish(void);
+
+// Hook por frame del game loop (sustituye a rl_state_publish()). Acumula el
+// minimo de health, incrementa el contador del hold y decide: si
+// rl_hold_reason() devuelve 0 AGUANTA (return inmediato, sin tocar los
+// semaforos: 0 sem_post y 0 sem_wait, para que el handshake siga siendo
+// estrictamente alterno); si devuelve != 0 publica con esa razon.
+void rl_state_tick(void);
+
+// Devuelve el bitmask RL_PUB_* de razones para publicar ESTE frame, o 0 para
+// seguir aguantando la accion. Expuesta para poder sondearla/testearla.
+//
+// PRECONDICION: el contador interno de frames del hold ya tiene que incluir el
+// frame en curso, es decir que hay que llamarla DESPUES del incremento que hace
+// rl_state_tick(). Llamarla antes desplaza el tope de --max-hold en un frame.
+uint32_t rl_hold_reason(void);
 
 // munmap + shm_unlink (+ sem_close/sem_unlink en modo sync). Idempotente.
 void rl_state_shutdown(void);
