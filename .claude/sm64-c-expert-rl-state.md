@@ -833,6 +833,48 @@ está vaciado a propósito).
 - El lado **Java** no expone todavía estos dos flags en la UI; hay que añadirlos a
   `java/GameLauncher.java` / `java/LevelSelector.java` cuando se quiera configurar desde
   el launcher.
-- No hay script de sondeo que mida el ahorro real de round-trips (frames por publicación
-  observados en BoB); queda para la verificación empírica.
+- Comportamiento ante muerte, estrella, agarrar un poste y `--spawn-y` sin suelo: **no
+  sondeado todavía** (es el paso siguiente del plan).
+
+### 12.9 Verificación empírica (`.claude/scripts/probe_frame_skip.py`)
+
+Script de sondeo: **lanza el juego** headless en BoB acto 1 (`--no-music --speed 20`),
+espera a `wait_for_level()` y alterna `A_BUTTON` / neutro imprimiendo por publicación
+`frame`, `Δframe`, `framesHeld`, `action` y `publishReason` descodificado a nombres de bit.
+Cierra la conexión en un `finally` para no dejar shm ni semáforos huérfanos.
+
+```bash
+.venv/bin/python3 .claude/scripts/probe_frame_skip.py --max-hold 60 --ticks 30
+.venv/bin/python3 .claude/scripts/probe_frame_skip.py --max-hold 1   # baseline
+.venv/bin/python3 .claude/scripts/probe_frame_skip.py --no-hold      # baseline real
+```
+
+**El script ALTERNA A y neutro a propósito.** El juego calcula
+`buttonPressed = button & (button ^ buttonDown)`, así que A solo cuenta en la transición
+suelto→pulsado: con A mantenido fijo Mario salta una vez y luego nada, lo que haría
+*parecer* roto el frame skip cuando lo roto sería el sondeo.
+
+Resultados medidos (2026-12-09, headless, `--speed 20`, nivel cargado en **169 frames**):
+
+| Config | Observado |
+|--------|-----------|
+| `--max-hold 60` | Un salto = **UNA** publicación de `framesHeld = 22` (`ACT_JUMP_LAND`); doble salto = **27** (`ACT_DOUBLE_JUMP_LAND`). **0/30 publicaciones con `ACT_FLAG_AIR`**: el agente nunca decide en el aire. Ningún `MAXHOLD` (el salto acaba antes de 60) |
+| `--max-hold 5` | 14/16 tics salen por `MAXHOLD` con `framesHeld` **exactamente 5** (nunca 4) |
+| `--max-hold 1` | `framesHeld == 1` en el 100% de los tics, una publicación por frame, `Δframe == 1` |
+| `--no-hold` | idéntico al anterior frame a frame, solo cambia `publishReason`: `DISABLED` en vez de `MAXHOLD` |
+
+**Invariante `Δframe == framesHeld`: OK en el 100% de los tics** de las cuatro pasadas.
+Es la comprobación que detectaría frames avanzando sin contabilizarse.
+
+Dos lecturas no obvias del log:
+
+- **Los tics de neutro publican con `framesHeld = 1`.** No es un fallo: tras aterrizar,
+  `ACT_JUMP_LAND` es grupo MOVING sin `AIR` ni `ATTACKING`, o sea **decidible**, así que
+  mientras Mario siga en el suelo se publica cada frame. El ahorro viene de los frames de
+  vuelo, no de los de suelo.
+- **`DECIDABLE|MAXHOLD` simultáneos** aparecen cuando el frame en que Mario toca suelo es
+  justo el que agota el tope. Confirma que `publishReason` es un bitmask y no un enum.
+
+El `framesHeld = 27` del doble salto queda **por encima del rango 15-25 que se esperaba**:
+el doble salto es más alto y tarda más en caer. Dato real, no se ajustó el criterio.
 

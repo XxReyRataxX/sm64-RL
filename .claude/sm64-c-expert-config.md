@@ -251,6 +251,9 @@ Scripts disponibles en `.claude/scripts/`:
 - `scan_symbol.sh <nombre>` — Busca un símbolo en src/ e include/
 - `scan_feature.sh <keyword>` — Archivos que mencionan una feature
 - `scan_makefile.sh` — Variables y targets del Makefile
+- `probe_frame_skip.py` — **lanza el juego** headless y sondea el frame skip
+  (`framesHeld`, `publishReason`, invariante `Δframe == framesHeld`). Ver §12.9
+  del fichero rl-state. Uso: `.venv/bin/python3 .claude/scripts/probe_frame_skip.py --max-hold 60`
 
 ---
 
