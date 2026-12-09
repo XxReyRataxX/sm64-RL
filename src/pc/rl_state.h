@@ -20,7 +20,7 @@
 #include <stdint.h>
 
 #define RL_STATE_MAGIC   0x534D3634u  // 'S','M','6','4'
-#define RL_STATE_VERSION 3u
+#define RL_STATE_VERSION 4u
 
 // Nombres de los objetos POSIX (se les concatena el <name> pasado por CLI).
 #define RL_SHM_PREFIX        "/sm64_state_"
@@ -99,6 +99,18 @@ struct RLStateShm {
     uint32_t numEnemies;
     struct RLEnemy enemies[RL_MAX_ENEMIES];
 
+    // --- Metadatos del frame skip (hold) ---
+    // Describen CUANTO avanzo el juego y POR QUE se publico este frame. Con la
+    // feature apagada el juego publica cada frame: framesHeld = 1,
+    // publishReason = RL_PUB_DISABLED y healthMin = health del frame actual.
+    // Guardados por inLevel igual que el resto de derivados: fuera del nivel
+    // healthMin vale 0 (espejo honesto de health, que tambien vale 0).
+    // INVARIANTE: framesHeld >= 1 SIEMPRE. Python puede dividir por el sin
+    // comprobar nada.
+    uint32_t framesHeld;     // frames avanzados desde la publicacion anterior
+    uint32_t publishReason;  // bitmask RL_PUB_*: por que se publico ESTE frame
+    int32_t  healthMin;      // minimo de `health` visto durante el hold
+
     // --- Sincronización para step(): Python escribe aquí ---
     // Se mantiene como ULTIMO campo del struct a proposito: es el unico campo
     // que escribe Python, y asi ACTIONBITS_OFFSET == sizeof(struct) - 4.
@@ -112,6 +124,18 @@ struct RLStateShm {
 //   bits 16..23 : stick_x  como int8  (-80..80)
 //   bits 24..31 : stick_y  como int8  (-80..80)
 // -----------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
+// Bitmask de `publishReason`: por que el juego dejo de mantener la accion y
+// publico este frame. Es un bitmask, no un enum: varias razones pueden darse en
+// el mismo frame (p.ej. DEAD + MAXHOLD).
+// -----------------------------------------------------------------------------
+#define RL_PUB_DECIDABLE    (1u << 0)  // Mario esta en un estado en que decidir importa
+#define RL_PUB_DEAD         (1u << 1)  // isDead paso a 1 durante el hold
+#define RL_PUB_STAR         (1u << 2)  // starCollected paso a 1 durante el hold
+#define RL_PUB_NOT_IN_LEVEL (1u << 3)  // inLevel paso a 0 (carga / salida de area)
+#define RL_PUB_MAXHOLD      (1u << 4)  // se agoto el limite de frames del hold
+#define RL_PUB_DISABLED     (1u << 5)  // frame skip apagado: se publica cada frame
+
 #define RL_ACTION_BUTTONS(bits) ((uint16_t)((bits) & 0xFFFFu))
 #define RL_ACTION_STICK_X(bits) ((int8_t)(((bits) >> 16) & 0xFFu))
 #define RL_ACTION_STICK_Y(bits) ((int8_t)(((bits) >> 24) & 0xFFu))

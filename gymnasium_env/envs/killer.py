@@ -29,8 +29,7 @@ ENEMY_FEATS     = 5
 ENEMY_OBS_DIM   = RL_MAX_ENEMIES * ENEMY_FEATS   # 80
 OBS_DIM         = MARIO_OBS_DIM + ENEMY_OBS_DIM  # 96
 
-DEFAULT_MAX_EPISODE_STEPS = 3000   # env steps (tras frame_skip)
-DEFAULT_FRAME_SKIP        = 4
+DEFAULT_MAX_EPISODE_STEPS = 3000   # env steps
 
 
 def _norm_angle_s16(angle: int):
@@ -80,14 +79,12 @@ class SM64KillerEnv(gym.Env):
     def __init__(self, shm_name: str = 'rl0',
                  game_binary: str = './build/us_pc/sm64.us',
                  render_mode=None,
-                 frame_skip: int = DEFAULT_FRAME_SKIP,
                  max_episode_steps: int = DEFAULT_MAX_EPISODE_STEPS,
                  warmup_max_steps: int = 1800):
         super().__init__()
         self.render_mode        = render_mode
         self._conn              = SM64Connection(shm_name=shm_name,
                                                  game_binary=game_binary)
-        self._frame_skip        = max(1, int(frame_skip))
         self._max_episode_steps = int(max_episode_steps)
         self._warmup_max_steps  = int(warmup_max_steps)
 
@@ -125,44 +122,23 @@ class SM64KillerEnv(gym.Env):
         return obs, info
 
     def step(self, action):
-        bits = encode_action(
-            stick=int(action[0]),
-            jump=int(action[1]),
-            attack=int(action[2]),
-            camera=int(action[3]),
-        )
-
-        total_reward = 0.0
-        terminated   = False
-        truncated    = False
-        s            = None
-
-        for _ in range(self._frame_skip):
-            try:
-                self._conn.send_action(bits)
-                s = self._conn.wait_state()
-            except RuntimeError:
-                # Timeout o juego muerto: truncamos con la ultima obs valida.
-                # Propagar la excepcion mata al learner (SB3 no la captura).
-                return (self._last_obs, total_reward, False, True,
-                        dict(self._last_info))
-
-            total_reward += self._compute_reward(s)
-            self._prev_coins = s['numCoins']
-            self._steps += 1
-
-            if bool(s['isDead']) or bool(s['starCollected']):
-                terminated = True
-                break
-            if self._steps >= self._max_episode_steps:
-                truncated = True
-                break
-
-        obs             = build_obs(s)
-        info            = self._build_info(s)
-        self._last_obs  = obs
-        self._last_info = info
-        return obs, float(total_reward), terminated, truncated, info
+        # TODO (ST-21): pendiente de reimplementar.
+        #
+        # El frame skip de numero fijo que habia aqui era incorrecto: casi
+        # ninguna accion de Mario dura 1 frame, asi que mantener la accion N
+        # frames fijos corta animaciones a medias (salto ~21 frames, punch
+        # ~13-15, dive + dive_slide >50) y deja que el agente decida en
+        # frames donde el juego ignora el input.
+        #
+        # Plan: repetir el input hasta que la accion termine, usando el campo
+        # `action` que la shm ya publica:
+        #     decidible = (action & ACT_GROUP_MASK) in {STATIONARY, MOVING}
+        #              and not (action & ACT_FLAG_AIR)
+        #              and not (action & ACT_FLAG_ATTACKING)
+        # con un tope duro (~60 frames) porque hay estados que nunca cumplen
+        # la condicion (muerte, warps, cutscenes) y en --state-sync el juego
+        # se quedaria bloqueado en sem_wait.
+        raise NotImplementedError('step() pendiente: ver TODO ST-21')
 
     def close(self):
         self._conn.close()

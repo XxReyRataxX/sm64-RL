@@ -26,6 +26,8 @@ import posix_ipc
 # uint8  isDead, starCollected, inLevel, inAir
 # uint32 numEnemies
 # RLEnemy enemies[RL_MAX_ENEMIES]   <- 16 slots x 28 bytes
+# uint32 framesHeld, publishReason  <- metadatos del frame skip (hold)
+# int32  healthMin
 # uint32 actionBits                 <- unico campo que escribe Python, siempre ultimo
 #
 # struct RLEnemy (28 bytes, 'BBxx3ffiI'):
@@ -41,6 +43,12 @@ import posix_ipc
 # Los slots vienen ORDENADOS por distToMario ascendente (slot 0 = mas cercano) y
 # numEnemies dice cuantos son validos. numEnemies == RL_MAX_ENEMIES significa
 # "16 o mas enemigos presentes": solo se exponen los 16 mas cercanos.
+#
+# framesHeld / publishReason / healthMin (version 4) describen cuanto avanzo el
+# juego desde la publicacion anterior y por que se publico este frame.
+# framesHeld >= 1 SIEMPRE (invariante del ABI). Con el frame skip apagado el
+# juego publica cada frame: framesHeld == 1 y publishReason == PUB_DISABLED.
+# publishReason es un bitmask (PUB_*), no un enum: pueden darse varias razones.
 #
 # No hay seqlock: la sincronizacion la dan los semaforos POSIX (--state-sync),
 # que garantizan que el struct ya esta escrito por completo cuando Python lee.
@@ -63,11 +71,19 @@ ENEMY_TYPE_CHAIN_CHOMP     = 4
 ENEMY_TYPE_KING_BOBOMB     = 5
 ENEMY_TYPE_BOBOMB          = 6
 
+# Bitmask de publishReason (RL_PUB_* en src/pc/rl_state.h)
+PUB_DECIDABLE    = 1 << 0   # Mario esta en un estado en que decidir importa
+PUB_DEAD         = 1 << 1   # isDead paso a 1 durante el hold
+PUB_STAR         = 1 << 2   # starCollected paso a 1 durante el hold
+PUB_NOT_IN_LEVEL = 1 << 3   # inLevel paso a 0 (carga / salida de area)
+PUB_MAXHOLD      = 1 << 4   # se agoto el limite de frames del hold
+PUB_DISABLED     = 1 << 5   # frame skip apagado: se publica cada frame
+
 _HEAD_FMT = '<IIIfffffffiiiIIIIiiiIIBBBB'   # hasta inAir incluido
-SHM_FMT  = _HEAD_FMT + 'I' + ENEMY_FMT * RL_MAX_ENEMIES + 'I'
+SHM_FMT  = _HEAD_FMT + 'I' + ENEMY_FMT * RL_MAX_ENEMIES + 'IIi' + 'I'
 SHM_SIZE = struct.calcsize(SHM_FMT)
 SHM_MAGIC = 0x534D3634  # 'SM64'
-SHM_VERSION = 3         # RL_STATE_VERSION en src/pc/rl_state.h
+SHM_VERSION = 4         # RL_STATE_VERSION en src/pc/rl_state.h
 
 _ENEMY_SUBFIELDS = ('type', 'active', 'pos0', 'pos1', 'pos2',
                     'dist', 'angle', 'action')
@@ -84,6 +100,7 @@ _FIELDS = [
     'isDead', 'starCollected', 'inLevel', 'inAir',
     'numEnemies',
 ] + [f'e{i}_{sub}' for i in range(RL_MAX_ENEMIES) for sub in _ENEMY_SUBFIELDS] + [
+    'framesHeld', 'publishReason', 'healthMin',
     'actionBits',
 ]
 _IDX = {name: i for i, name in enumerate(_FIELDS)}
@@ -94,7 +111,7 @@ ACTIONBITS_OFFSET = SHM_SIZE - 4
 
 # Sanity check del ABI: si esto salta, el struct C y SHM_FMT se han desincronizado.
 assert ENEMY_SIZE == 28, f'RLEnemy deberia medir 28 bytes, mide {ENEMY_SIZE}'
-assert SHM_SIZE == 548, f'RLStateShm deberia medir 548 bytes, mide {SHM_SIZE}'
+assert SHM_SIZE == 560, f'RLStateShm deberia medir 560 bytes, mide {SHM_SIZE}'
 assert len(_FIELDS) == len(struct.unpack(SHM_FMT, b'\0' * SHM_SIZE)), \
     '_FIELDS no cuadra con SHM_FMT'
 

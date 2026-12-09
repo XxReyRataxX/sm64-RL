@@ -425,6 +425,13 @@ void rl_state_publish(void) {
 
         sShm->inAir = (uint8_t)(inLevel && (m->action & ACT_FLAG_AIR) != 0);
 
+        // Frame skip APAGADO: se publica cada frame, asi que el "hold" dura
+        // exactamente 1 frame y el minimo de health del hold es el health actual.
+        // framesHeld >= 1 es un invariante del ABI (ver rl_state.h).
+        sShm->framesHeld    = 1;
+        sShm->publishReason = RL_PUB_DISABLED;
+        sShm->healthMin     = (int32_t)m->health;
+
         // Mismo contrato que las demas banderas derivadas: fuera del nivel los
         // objetos no existen (o son los del area anterior a medio descargar), asi
         // que el bloque de enemigos se publica vacio en vez de con basura.
@@ -438,6 +445,12 @@ void rl_state_publish(void) {
         sShm->inLevel = 0;
         sShm->numEnemies = 0;
         memset(sShm->enemies, 0, sizeof(sShm->enemies));
+
+        // Coherente con el resto de campos de esta rama: sin Mario, health vale 0
+        // y healthMin tambien. framesHeld se mantiene en 1 (invariante >= 1).
+        sShm->framesHeld    = 1;
+        sShm->publishReason = RL_PUB_DISABLED;
+        sShm->healthMin     = 0;
     }
 
     // Asegura que todas las escrituras del estado sean visibles antes del post.
