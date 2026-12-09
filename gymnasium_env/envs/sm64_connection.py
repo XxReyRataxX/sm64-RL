@@ -78,6 +78,7 @@ PUB_STAR         = 1 << 2   # starCollected paso a 1 durante el hold
 PUB_NOT_IN_LEVEL = 1 << 3   # inLevel paso a 0 (carga / salida de area)
 PUB_MAXHOLD      = 1 << 4   # se agoto el limite de frames del hold
 PUB_DISABLED     = 1 << 5   # frame skip apagado: se publica cada frame
+PUB_AIR_GAP      = 1 << 6   # hueco de decision en el aire (--air-hold N)
 
 _HEAD_FMT = '<IIIfffffffiiiIIIIiiiIIBBBB'   # hasta inAir incluido
 SHM_FMT  = _HEAD_FMT + 'I' + ENEMY_FMT * RL_MAX_ENEMIES + 'IIi' + 'I'
@@ -148,7 +149,7 @@ class SM64Connection:
                  extra_args: list = None, timeout: float = 2.0,
                  startup_timeout: float = 15.0, no_render: bool = True,
                  hold_until_decidable: bool = False, max_hold: int = 12,
-                 speed: float = 1.0):
+                 air_hold: int = 4, speed: float = 1.0):
         self.shm_name        = shm_name
         self.game_binary     = game_binary
         self.extra_args      = extra_args or []
@@ -156,6 +157,11 @@ class SM64Connection:
         self.no_render       = no_render
         self.hold_until_decidable = hold_until_decidable
         self.max_hold        = max_hold
+        # Hueco de decision en el aire: cada cuantos frames de vuelo se publica.
+        # 0 = desactivado (aguantar hasta aterrizar). Sin esto el agente nunca
+        # recibe un tic con ACT_FLAG_AIR y no puede hacer dive / ground pound /
+        # patada aerea. Solo tiene efecto con hold_until_decidable.
+        self.air_hold        = air_hold
 
         # TIMEOUT DERIVADO DEL FRAME SKIP. Con --hold-until-decidable el juego
         # puede avanzar hasta `max_hold` frames antes de publicar, asi que el
@@ -216,6 +222,7 @@ class SM64Connection:
             # El C ignora el hold si no hay --state-sync (lo avisa por stderr);
             # aqui siempre lo hay, asi que el flag tiene efecto.
             args += ['--hold-until-decidable', '--max-hold', str(self.max_hold)]
+            args += ['--air-hold', str(self.air_hold)]
         args += self.extra_args
 
         self._owes_action = False

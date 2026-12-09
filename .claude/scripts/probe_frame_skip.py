@@ -59,7 +59,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..',
 from gymnasium_env.envs.sm64_actions import encode_action                 # noqa: E402
 from gymnasium_env.envs.sm64_connection import SM64Connection, PUB_DEAD   # noqa: E402
 from gymnasium_env.envs.sm64_connection import (                          # noqa: E402
-    PUB_DECIDABLE, PUB_DISABLED, PUB_MAXHOLD, PUB_NOT_IN_LEVEL, PUB_STAR,
+    PUB_AIR_GAP, PUB_DECIDABLE, PUB_DISABLED, PUB_MAXHOLD, PUB_NOT_IN_LEVEL,
+    PUB_STAR,
 )
 
 # Nombres de bits de publishReason, para que el log se lea.
@@ -70,6 +71,7 @@ _PUB_BITS = [
     (PUB_NOT_IN_LEVEL, 'NOT_IN_LEVEL'),
     (PUB_MAXHOLD,      'MAXHOLD'),
     (PUB_DISABLED,     'DISABLED'),
+    (PUB_AIR_GAP,      'AIR_GAP'),
 ]
 
 # Acciones de suelo que esperamos ver al final de un salto. Son los IDs
@@ -142,7 +144,15 @@ _AIR_ACTIONS = {
     0x088: 'ACT_LONG_JUMP',
     0x08C: 'ACT_FREEFALL',
     0x08D: 'ACT_FREEFALL_LAND',
+    # Acciones que SOLO se pueden pedir en el aire: son la razon de existir del
+    # hueco de decision aereo (--air-hold).
+    0x08A: 'ACT_DIVE',
+    0x0A9: 'ACT_GROUND_POUND',
+    0x0AC: 'ACT_JUMP_KICK',
+    0x056: 'ACT_DIVE_SLIDE',
 }
+
+ACT_DIVE = 0x0188088A
 
 ACT_FLAG_AIR = 0x00000800
 
@@ -175,6 +185,9 @@ def main() -> int:
     ap.add_argument('--star', default='1')
     ap.add_argument('--speed', default='20')
     ap.add_argument('--max-hold', type=int, default=60)
+    ap.add_argument('--air-hold', type=int, default=None,
+                    help='hueco de decision en el aire (frames). Si no se pasa, '
+                         'el binario usa su default (4). 0 = desactivado')
     ap.add_argument('--ticks', type=int, default=40,
                     help='publicaciones a registrar tras cargar el nivel')
     ap.add_argument('--no-hold', action='store_true',
@@ -186,9 +199,13 @@ def main() -> int:
                          'el timeout derivado usa los 30 fps NOMINALES, y un '
                          'render lento (WSLg) tarda mas que eso por frame')
     ap.add_argument('--input', default='jump-alt',
-                    choices=['jump-alt', 'neutral', 'forward'],
+                    choices=['jump-alt', 'neutral', 'forward', 'dive'],
                     help='patron de input: jump-alt alterna A/neutro (default), '
-                         'neutral no pulsa nada, forward mantiene el stick arriba')
+                         'neutral no pulsa nada, forward mantiene el stick arriba, '
+                         'dive corre, salta y pulsa B en el primer tic AIR+AIR_GAP')
+    ap.add_argument('--run-tics', type=int, default=40,
+                    help='patron dive: tics de carrerilla antes de saltar. El '
+                         'dive exige forwardVel > 28 (si no sale ACT_JUMP_KICK)')
     ap.add_argument('--extra-arg', action='append', default=[], dest='extra_arg',
                     help='argumento crudo extra para el binario (repetible); '
                          'para --spawn-*, --enemy, etc.')
@@ -205,6 +222,8 @@ def main() -> int:
     ]
     if not args.no_hold:
         extra += ['--hold-until-decidable', '--max-hold', str(args.max_hold)]
+        if args.air_hold is not None:
+            extra += ['--air-hold', str(args.air_hold)]
     extra += args.extra_arg
 
     conn = SM64Connection(
@@ -224,6 +243,20 @@ def main() -> int:
     neutral = encode_action()
     jump = encode_action(jump=1)
     forward = encode_action(stick=1)
+    attack = encode_action(attack=1)
+    # El dive exige forwardVel > 28.0f (mario_actions_airborne.c:110); con menos
+    # el juego da ACT_JUMP_KICK. Por eso el patron 'dive' mantiene el stick
+    # adelante en TODOS los tics y hace carrerilla antes de saltar.
+    fwd_jump = encode_action(stick=1, jump=1)
+    fwd_attack = encode_action(stick=1, attack=1)
+
+    # Estado del patron 'dive'. El juego calcula
+    #   buttonPressed = button & (button ^ buttonDown)
+    # asi que B solo cuenta en la TRANSICION suelto->pulsado: por eso el tic
+    # anterior al de la B tiene que ir SIN B (aqui va neutro o solo A). Si no,
+    # el dive no saldria y parecerian fallar el diseno y no el sondeo.
+    dive = {'jumped': False, 'b_tic': None, 'b_state': None, 'seen': None,
+            'air_gap_tic': None, 'jump_vel': None}
 
     stop_bit = {'DEAD': PUB_DEAD, 'STAR': PUB_STAR,
                 'NOT_IN_LEVEL': PUB_NOT_IN_LEVEL}.get(args.stop_on.upper(), 0)
@@ -239,7 +272,7 @@ def main() -> int:
         print()
         print(f'{"tic":>4} {"frame":>7} {"dframe":>6} {"held":>4} {"in":>7} '
               f'{"hp":>5} {"hpMin":>5} {"posY":>9} '
-              f'{"action":>10} {"air":>3}  {"act_name":<24} publishReason')
+              f'{"action":>10} {"air":>3} {"fVel":>6}  {"act_name":<24} publishReason')
         print('-' * 140)
 
         prev_frame = s['frame']
@@ -250,6 +283,23 @@ def main() -> int:
                 bits = neutral
             elif args.input == 'forward':
                 bits = forward
+            elif args.input == 'dive':
+                in_air = bool(s['action'] & ACT_FLAG_AIR)
+                air_gap = bool(s['publishReason'] & PUB_AIR_GAP)
+                if in_air and air_gap and dive['air_gap_tic'] is None:
+                    dive['air_gap_tic'] = tic
+                if tic < args.run_tics:
+                    bits = forward                   # carrerilla
+                elif not dive['jumped']:
+                    bits = fwd_jump                  # A desde suelto
+                    dive['jumped'] = True
+                    dive['jump_vel'] = s['forwardVel']
+                elif (dive['b_tic'] is None and in_air and air_gap):
+                    bits = fwd_attack                # B desde suelto
+                    dive['b_tic'] = tic
+                    dive['b_state'] = dict(s)
+                else:
+                    bits = forward                   # A y B sueltos
             else:
                 bits = jump if tic % 2 == 0 else neutral
             conn.send_action(bits)
@@ -269,8 +319,14 @@ def main() -> int:
                   f'0x{s["health"]:04X} 0x{s["healthMin"]:04X} '
                   f'{s["pos1"]:>9.1f} '
                   f'0x{s["action"]:08X} '
-                  f'{"AIR" if s["action"] & ACT_FLAG_AIR else "-":>3}  '
+                  f'{"AIR" if s["action"] & ACT_FLAG_AIR else "-":>3} '
+                  f'{s["forwardVel"]:>6.1f}  '
                   f'{act_name(s["action"]):<24} {pub_names(s["publishReason"])}')
+
+            if args.input == 'dive' and dive['b_tic'] is not None \
+                    and dive['seen'] is None and s['action'] == ACT_DIVE:
+                dive['seen'] = dict(s)
+                dive['seen']['tic'] = tic
 
             if stop_bit and (s['publishReason'] & stop_bit):
                 print(f'[probe] corte: publishReason trae {args.stop_on.upper()} '
@@ -290,6 +346,8 @@ def main() -> int:
               f'media={sum(helds)/len(helds):.2f}')
         air = sum(1 for r in rows if r['action'] & ACT_FLAG_AIR)
         print(f'    publicaciones con ACT_FLAG_AIR: {air}/{len(rows)}')
+        gap = sum(1 for r in rows if r['reason'] & PUB_AIR_GAP)
+        print(f'    publicaciones con AIR_GAP: {gap}/{len(rows)}')
     print(f'[2] INVARIANTE dframe == framesHeld: '
           f'{"OK" if not bad else f"ROTO en {len(bad)} tics"}')
     for r in bad:
@@ -311,6 +369,33 @@ def main() -> int:
                  if maxhold_hits else ''))
         print(f'    (con --max-hold {args.max_hold} el framesHeld de un MAXHOLD '
               f'debe ser exactamente {args.max_hold})')
+    if args.input == 'dive':
+        print()
+        print('=== DIVE (hueco de decision aereo) ===')
+        if dive['jump_vel'] is not None:
+            print(f'    forwardVel al pulsar A: {dive["jump_vel"]:.2f} '
+                  f'(el dive exige > 28.0)')
+        if dive['air_gap_tic'] is None:
+            print('    NO hubo ningun tic con ACT_FLAG_AIR + AIR_GAP')
+        else:
+            print(f'    primer tic AIR+AIR_GAP: {dive["air_gap_tic"]}')
+        if dive['b_tic'] is None:
+            print('    B nunca se pudo mandar (no hubo tic aereo)')
+        else:
+            b = dive['b_state']
+            print(f'    B mandada en el tic {dive["b_tic"]} '
+                  f'(frame={b["frame"]} action=0x{b["action"]:08X} '
+                  f'{act_name(b["action"])} held={b["framesHeld"]})')
+        if dive['seen'] is None:
+            print(f'    ACT_DIVE (0x{ACT_DIVE:08X}): NO alcanzado')
+        else:
+            d = dive['seen']
+            print(f'    ACT_DIVE alcanzado en el tic {d["tic"]}: '
+                  f'action=0x{d["action"]:08X} frame={d["frame"]} '
+                  f'held={d["framesHeld"]} reason={pub_names(d["publishReason"])}')
+        if dive['seen'] is None:
+            return 2
+
     return 0 if not bad else 1
 
 

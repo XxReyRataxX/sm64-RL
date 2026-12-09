@@ -135,6 +135,7 @@ struct RLStateShm {
 #define RL_PUB_NOT_IN_LEVEL (1u << 3)  // inLevel paso a 0 (carga / salida de area)
 #define RL_PUB_MAXHOLD      (1u << 4)  // se agoto el limite de frames del hold
 #define RL_PUB_DISABLED     (1u << 5)  // frame skip apagado: se publica cada frame
+#define RL_PUB_AIR_GAP      (1u << 6)  // hueco de decision en el aire (--air-hold N)
 
 #define RL_ACTION_BUTTONS(bits) ((uint16_t)((bits) & 0xFFFFu))
 #define RL_ACTION_STICK_X(bits) ((int8_t)(((bits) >> 16) & 0xFFu))
@@ -157,8 +158,16 @@ extern int8_t   gRLStickY;
 // porque esconderia frames a un lector que hace polling.
 // gRLMaxHold (--max-hold N): tope duro de frames por hold, clamp 1..600.
 // Con 1 el hold nunca aguanta (equivale a publicar cada frame).
+// gRLAirHold (--air-hold N): "hueco de decision en el aire". Mientras Mario
+// este en un estado aereo (ACT_FLAG_AIR) y no decidible, se publica cada N
+// frames en vez de aguantar hasta aterrizar, para que el agente pueda ejecutar
+// dive / ground pound / patada aerea (B / Z / A durante ACT_JUMP). Default 4.
+// Con 0 el hueco queda DESACTIVADO (se aguanta hasta aterrizar, comportamiento
+// anterior). Clamp 0..600. Si --air-hold > --max-hold gana el mas restrictivo
+// (maxHold), porque ambos terminos se OR-ean en rl_hold_reason().
 extern int      gRLHoldUntilDecidable;
 extern uint32_t gRLMaxHold;
+extern uint32_t gRLAirHold;
 
 // Abre/crea la shm `/sm64_state_<name>`. Si sync_mode != 0 abre además los
 // semáforos `/sm64_state_<name>` y `/sm64_action_<name>`. Registra atexit().

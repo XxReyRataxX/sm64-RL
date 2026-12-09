@@ -282,6 +282,7 @@ def run_connect(idx: int, args: argparse.Namespace, stop: threading.Event) -> No
         timeout=args.step_timeout,
         hold_until_decidable=getattr(args, 'hold_until_decidable', False),
         max_hold=getattr(args, 'max_hold', 12),
+        air_hold=getattr(args, 'air_hold', 4),
         speed=args.speed,
     )
 
@@ -401,6 +402,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--max-hold', type=int, default=12,
                    help='tope de frames que se mantiene una accion con '
                         '--hold-until-decidable (clamp 1..600 en el binario)')
+    p.add_argument('--air-hold', type=int, default=4,
+                   help='hueco de decision en el aire: publica cada N frames de '
+                        'vuelo para que el agente pueda hacer dive / ground pound / '
+                        'patada aerea. 0 = desactivado (aguantar hasta aterrizar). '
+                        'Solo tiene efecto con --hold-until-decidable')
 
     # Spawn overrides — todos opcionales; sin --spawn-mode se mantiene el warp
     # por defecto del juego. Ver `spawn_args_for()` para el reparto.
@@ -497,7 +503,7 @@ def main(argv: list[str] | None = None) -> int:
         f'modo={args.mode} nivel={args.level} estrella={args.star} '
         f'speed={args.speed:.1f}× render={args.render} '
         f'hold={"on" if args.hold_until_decidable else "off"}'
-        f'{f" max_hold={args.max_hold}" if args.hold_until_decidable else ""}')
+        f'{f" max_hold={args.max_hold} air_hold={args.air_hold}" if args.hold_until_decidable else ""}')
     emit('start', instances=args.instances, algo=args.algo, mode=args.mode,
          shm_prefix=args.shm_prefix)
 

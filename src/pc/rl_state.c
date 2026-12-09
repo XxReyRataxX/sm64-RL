@@ -53,6 +53,8 @@ int8_t   gRLStickY     = 0;
 // Configuracion del frame skip (parseada en pc_main.c, ver rl_state.h).
 int      gRLHoldUntilDecidable = 0;
 uint32_t gRLMaxHold            = 12;
+// Hueco de decision en el aire: 0 = desactivado (aguantar hasta aterrizar).
+uint32_t gRLAirHold            = 4;
 
 // --- Estado del hold ---------------------------------------------------------
 // sFramesHeld cuenta los frames avanzados desde la publicacion anterior,
@@ -409,8 +411,13 @@ int rl_state_init(const char *name, int sync_mode) {
 
     if (gRLHoldUntilDecidable) {
         if (sSyncMode) {
-            fprintf(stderr, "[rl_state] frame skip activo: hold hasta decidible, max-hold=%u frames\n",
-                    gRLMaxHold);
+            if (gRLAirHold != 0u) {
+                fprintf(stderr, "[rl_state] frame skip activo: hold hasta decidible, max-hold=%u frames, "
+                                "air-hold=%u frames\n", gRLMaxHold, gRLAirHold);
+            } else {
+                fprintf(stderr, "[rl_state] frame skip activo: hold hasta decidible, max-hold=%u frames, "
+                                "air-hold desactivado (se aguanta hasta aterrizar)\n", gRLMaxHold);
+            }
         } else {
             // Sin semaforos Python lee por polling: aguantar frames se los
             // esconderia en silencio. Se ignora el hold en vez de degradar los datos.
@@ -628,6 +635,25 @@ uint32_t rl_hold_reason(void) {
     // comportamiento sin frame skip).
     if (sFramesHeld >= gRLMaxHold) {
         reason |= RL_PUB_MAXHOLD;
+    }
+
+    // Hueco de decision en el aire. Sin esto el agente NUNCA recibe el testigo
+    // mientras Mario vuela (el filtro de decidible excluye ACT_FLAG_AIR), asi
+    // que no puede ejecutar dive (B), ground pound (Z) ni patada aerea (A):
+    // esas acciones se piden DURANTE ACT_JUMP. Con gRLAirHold = N se publica
+    // cada N frames de vuelo.
+    //   - Se usa ACT_FLAG_AIR y NO el grupo ACT_GROUP_AIRBORNE a proposito: es
+    //     exactamente el complemento del filtro de decidibilidad, asi que cubre
+    //     tambien las acciones de grupo STATIONARY/MOVING que ocurren en el
+    //     aire (p.ej. ACT_AIR_THROW_LAND).
+    //   - La comparacion va SIN "+ 1", igual que la de MAXHOLD: sFramesHeld ya
+    //     incluye el frame en curso (precondicion de esta funcion).
+    //   - gRLAirHold == 0 desactiva el hueco.
+    //   - Si gRLAirHold > gRLMaxHold gana el mas restrictivo (MAXHOLD): ambos
+    //     terminos se OR-ean, el primero que se cumple publica.
+    if (gRLAirHold != 0u && (m->action & ACT_FLAG_AIR) != 0
+        && sFramesHeld >= gRLAirHold) {
+        reason |= RL_PUB_AIR_GAP;
     }
 
     return reason;

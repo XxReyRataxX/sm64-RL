@@ -93,6 +93,7 @@ if (strcmp(argv[i], "--level") == 0 && i + 1 < argc) {
 | `--enemy TYPE,IDX,X,Z` | lista | `gEnemyOverrides[]` / `gEnemyOverrideCount` | repetible, ≤ 32; X/Z clamp ±32767; **Y siempre auto-floor** (ver §13) |
 | `--hold-until-decidable` | flag | `gRLHoldUntilDecidable = 1` | frame skip; **requiere `--state-sync`**, default OFF (ver §12 del fichero rl-state) |
 | `--max-hold <n>` | `uint32_t` | `gRLMaxHold` | default **12**, clamp 1–600 no fatal; sin el flag anterior no hace nada |
+| `--air-hold <n>` | `uint32_t` | `gRLAirHold` | **hueco de decisión en el aire**: publica cada n frames de vuelo (dive / ground pound). Default **4**, clamp 0–600 no fatal, **0 = desactivado**; sin `--hold-until-decidable` no hace nada (ver §12.11 del fichero rl-state) |
 
 ### `--speed` y el throughput
 
@@ -254,6 +255,8 @@ Scripts disponibles en `.claude/scripts/`:
 - `probe_frame_skip.py` — **lanza el juego** headless y sondea el frame skip
   (`framesHeld`, `publishReason`, invariante `Δframe == framesHeld`). Ver §12.9
   del fichero rl-state. Uso: `.venv/bin/python3 .claude/scripts/probe_frame_skip.py --max-hold 60`
+  Patrón `--input dive` (+ `--air-hold`, `--run-tics`) para sondear el hueco de
+  decisión aéreo: §12.11 del fichero rl-state
 
 ---
 
@@ -272,6 +275,7 @@ Scripts disponibles en `.claude/scripts/`:
 | 2026-12-09 | **Frame skip paso 1** — bump de ABI `RL_STATE_VERSION 3→4` con la feature **APAGADA**: campos `framesHeld`/`publishReason`/`healthMin` (tras `enemies[]`, antes de `actionBits`) + bitmask `RL_PUB_*`; `sizeof` 548→560, `offsetof(actionBits)` 544→556, `offsetof(enemies)` sin mover (96). Lado Python en el mismo commit (`SHM_VERSION = 4`, `SHM_FMT` con `'IIi'`, `_FIELDS`, assert 560, constantes `PUB_*`) → ver §9.6.1 en `sm64-c-expert-rl-state.md` | `src/pc/rl_state.h`, `src/pc/rl_state.c`, `gymnasium_env/envs/sm64_connection.py` |
 | 2026-12-09 | **Frame skip paso 2** — `rl_state_tick()` (nuevo hook del frame, sustituye a `rl_state_publish()`), `rl_hold_reason()`, acumulador de `healthMin`, helpers factorizados `rl_in_level()`/`rl_is_dead()`/`rl_is_star()`, flags `--hold-until-decidable` + `--max-hold` (default 12). **Opt-in: sin flags el comportamiento es idéntico al anterior.** Agua fuera de los decidibles por decisión explícita → ver §12 en `sm64-c-expert-rl-state.md` | `src/pc/rl_state.h`, `src/pc/rl_state.c`, `src/pc/pc_main.c`, `gymnasium_env/envs/sm64_connection.py`, `gymnasium_env/runner.py` |
 | 2026-12-09 | Sondeo empírico del frame skip (`.claude/scripts/probe_frame_skip.py`, nuevo): salto/`maxHold`/invariante + casos límite (poste, muerte, `--spawn-y` sin suelo) → §12.9 y §12.10 en `sm64-c-expert-rl-state.md`. Corregido §13: el formato real de `--enemy` es `TYPE,IDX,X,Z` (4 campos, Y siempre auto-floor), no 5 | `.claude/scripts/probe_frame_skip.py` (nuevo), doc only |
+| 2026-12-09 | **Frame skip paso 3 — hueco de decisión en el aire**: flag `--air-hold N` (default **4**) + global `gRLAirHold` + bit `RL_PUB_AIR_GAP` (1u << 6) / `PUB_AIR_GAP`. **Sin bump de ABI** (`publishReason` ya era `uint32_t`, `sizeof` sigue 560, `RL_STATE_VERSION` sigue 4). Resuelve que el agente no pudiera hacer dive/ground pound/patada aérea porque nunca recibía un tic con `ACT_FLAG_AIR`. **Dive verificado en caliente en BoB** (`ACT_DIVE 0x0188088A` alcanzado desde un tic `AIR_GAP`) → §12.11 en `sm64-c-expert-rl-state.md` | `src/pc/rl_state.h`, `src/pc/rl_state.c`, `src/pc/pc_main.c`, `gymnasium_env/envs/sm64_connection.py`, `gymnasium_env/runner.py`, `.claude/scripts/probe_frame_skip.py` |
 | 2026-12-09 | Fix off-by-one de `MAXHOLD`: `sFramesHeld + 1 >= gRLMaxHold` → `sFramesHeld >= gRLMaxHold` (el tope efectivo era `N-1`). Precondición de `rl_hold_reason()` documentada en `.c` y `.h` → §12.3 en `sm64-c-expert-rl-state.md` | `src/pc/rl_state.c`, `src/pc/rl_state.h` |
 
 ---

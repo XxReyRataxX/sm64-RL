@@ -167,9 +167,16 @@ mismo frame (p.ej. `DEAD | MAXHOLD`).
 | `1u << 3` | `RL_PUB_NOT_IN_LEVEL` | `PUB_NOT_IN_LEVEL` | `inLevel` pasó a 0 (carga / salida de área) |
 | `1u << 4` | `RL_PUB_MAXHOLD` | `PUB_MAXHOLD` | se agotó el límite de frames del hold |
 | `1u << 5` | `RL_PUB_DISABLED` | `PUB_DISABLED` | frame skip apagado: se publica cada frame |
+| `1u << 6` | `RL_PUB_AIR_GAP` | `PUB_AIR_GAP` | hueco de decision en el aire (`--air-hold N`), §12.11 |
 
-Con el frame skip apagado **solo se emite `RL_PUB_DISABLED`**; los otros cinco bits los
+Con el frame skip apagado **solo se emite `RL_PUB_DISABLED`**; los otros seis bits los
 pone `rl_hold_reason()` cuando está encendido (§12).
+
+**Añadir un bit nuevo al bitmask NO requiere bump de ABI** (verificado al añadir
+`RL_PUB_AIR_GAP` el 2026-12-09): `publishReason` ya es `uint32_t`, los bits altos
+estaban libres, el layout del struct no se mueve y `sizeof` sigue siendo 560. Lo único
+obligatorio es añadir la constante espejo en `sm64_connection.py` en el mismo commit.
+`RL_STATE_VERSION` se queda en **4**.
 
 El frame skip que consume estos campos está implementado: ver **§12**.
 
@@ -654,9 +661,11 @@ física.
 |------|------|---------|-------|
 | `--hold-until-decidable` | flag | **OFF** | enciende el hold. **Requiere `--state-sync`** |
 | `--max-hold <N>` | `int` → `uint32_t` | **12** | tope duro de frames por hold; clamp **1..600** no fatal |
+| `--air-hold <N>` | `int` → `uint32_t` | **4** | hueco de decisión en el aire: publica cada N frames de vuelo; clamp **0..600** no fatal; **0 = desactivado**. Ver §12.11 |
 
-Globals: `int gRLHoldUntilDecidable` y `uint32_t gRLMaxHold`, definidos en
-`rl_state.c` junto al resto de globals del subsistema, `extern` en `rl_state.h`.
+Globals: `int gRLHoldUntilDecidable`, `uint32_t gRLMaxHold` y `uint32_t gRLAirHold`,
+definidos en `rl_state.c` junto al resto de globals del subsistema, `extern` en
+`rl_state.h`.
 Parseados en `main()` (`pc_main.c`) con `strcmp`/`atoi`, como el resto.
 
 Casos degradados, todos **no fatales** y avisados por `stderr` (recordatorio:
@@ -668,6 +677,9 @@ Casos degradados, todos **no fatales** y avisados por `stderr` (recordatorio:
 | `--max-hold` sin `--hold-until-decidable` | aviso tras el bucle de argv: "no tiene efecto sin --hold-until-decidable" |
 | `--hold-until-decidable` **sin `--state-sync`** | **el hold se IGNORA** (`rl_hold_reason()` devuelve `RL_PUB_DISABLED`), con aviso en `rl_state_init()` |
 | `--max-hold 1` | el hold nunca aguanta: `MAXHOLD` se cumple en el primer frame |
+| `--air-hold` fuera de 0..600 | se recorta y se avisa (`--air-hold N fuera de rango, se usa 0 (desactivado)\|600`) |
+| `--air-hold` sin `--hold-until-decidable` | aviso tras el bucle de argv: "no tiene efecto sin --hold-until-decidable" |
+| `--air-hold > --max-hold` | aviso: gana el más restrictivo (`maxHold`), el hueco aéreo nunca se alcanza |
 
 **Por qué el hold exige `--state-sync`:** sin semáforos Python lee por *polling*; aguantar
 frames le **esconde estados** sin que se entere (vería `frame` saltando sin explicación).
@@ -686,6 +698,9 @@ if (rl_is_dead(m))                         reason |= RL_PUB_DEAD;
 if (rl_is_star(m))                         reason |= RL_PUB_STAR;
 if (decidable)                             reason |= RL_PUB_DECIDABLE;
 if (sFramesHeld >= gRLMaxHold)             reason |= RL_PUB_MAXHOLD;
+if (gRLAirHold != 0
+    && (m->action & ACT_FLAG_AIR) != 0
+    && sFramesHeld >= gRLAirHold)          reason |= RL_PUB_AIR_GAP;   // §12.11
 return reason;
 ```
 
@@ -794,8 +809,9 @@ Esa es justamente la razón de que `healthMin` exista como campo aparte de `heal
 ### 12.7 Lado Python
 
 `gymnasium_env/envs/sm64_connection.py` — `SM64Connection.__init__` acepta
-`hold_until_decidable=False`, `max_hold=12`, `speed=1.0`, y `launch()` añade
-`--hold-until-decidable --max-hold N` a la línea de comandos cuando procede.
+`hold_until_decidable=False`, `max_hold=12`, `air_hold=4`, `speed=1.0`, y `launch()`
+añade `--hold-until-decidable --max-hold N --air-hold M` a la línea de comandos cuando
+procede (los tres solo si `hold_until_decidable`).
 
 **Timeout derivado** (el cambio que de verdad hacía falta): con el hold activo el tiempo
 entre dos estados ya no es "un frame", es **hasta `max_hold` frames**, así que el
@@ -816,10 +832,13 @@ El `RuntimeError` de `wait_state()` ahora dice si el frame skip está activo y c
 `max_hold`, para que un timeout no se lea como desincronización del handshake cuando en
 realidad el juego solo estaba aguantando.
 
-`gymnasium_env/runner.py` — flags `--hold-until-decidable` y `--max-hold N` (default 12)
-que se propagan a `SM64Connection` junto con `speed=args.speed`; la línea de log de
-arranque muestra `hold=on/off` y el `max_hold`. **`killer.py` no se tocó** (su `step()`
-está vaciado a propósito).
+`gymnasium_env/runner.py` — flags `--hold-until-decidable`, `--max-hold N` (default 12) y
+`--air-hold N` (default 4) que se propagan a `SM64Connection` junto con `speed=args.speed`;
+la línea de log de arranque muestra `hold=on/off`, `max_hold` y `air_hold`.
+**`killer.py` no se tocó** (su `step()` está vaciado a propósito).
+
+**El timeout derivado NO se tocó**: sigue calculándose con `max_hold`, que es el peor caso
+real (el hueco aéreo solo puede acortar el tiempo entre publicaciones, nunca alargarlo).
 
 ### 12.8 Pendientes conocidos
 
@@ -830,7 +849,7 @@ está vaciado a propósito).
   a propósito, pendiente de discutir.
 - **`ACT_GROUP_SUBMERGED` fuera de los decidibles por decisión explícita** (no hay agua en
   BoB). Si el TFG se extendiera a JRB/DDD/WDW hay que revisar §12.3.
-- El lado **Java** no expone todavía estos dos flags en la UI; hay que añadirlos a
+- El lado **Java** no expone todavía estos tres flags en la UI; hay que añadirlos a
   `java/GameLauncher.java` / `java/LevelSelector.java` cuando se quiera configurar desde
   el launcher.
 - Comportamiento ante muerte, estrella, agarrar un poste y `--spawn-y` sin suelo: **no
@@ -980,3 +999,92 @@ reloj. Por eso el script tiene `--step-timeout` (default 2.0): **con `--render` 
 subirlo** (se usó 30-60 s). No es un fallo del frame skip, es que el peor caso real depende
 del render, que el cálculo no modela.
 
+### 12.11 Hueco de decisión en el aire (`--air-hold N`)
+
+> Añadido 2026-12-09. **Default 4 frames, activo en cuanto se usa
+> `--hold-until-decidable`** (a diferencia del hold, que es opt-in global).
+> `--air-hold 0` lo desactiva y restaura el comportamiento anterior (aguantar hasta
+> aterrizar). **No bumpea el ABI**: solo añade un bit al bitmask `publishReason`
+> (ver nota en §9.6.1). `RL_STATE_VERSION` sigue siendo `4`.
+
+#### El problema que resuelve
+
+El filtro de decidibilidad de §12.3 excluye `ACT_FLAG_AIR`, así que con el hold
+encendido el agente **nunca** recibía el testigo mientras Mario volaba (medido: 0/30
+publicaciones con `ACT_FLAG_AIR`, §12.9). Consecuencia real, no teórica: **dive (B),
+ground pound (Z) y patada aérea (A/B) se piden DURANTE `ACT_JUMP`**, así que eran
+inalcanzables para la política. En Bob-omb Battlefield el dive y el ground pound
+importan, así que era una pérdida de expresividad, no una optimización.
+
+#### Implementación
+
+Término nuevo al final de `rl_hold_reason()`, OR-eado como los demás:
+
+```c
+if (gRLAirHold != 0u && (m->action & ACT_FLAG_AIR) != 0
+    && sFramesHeld >= gRLAirHold) {
+    reason |= RL_PUB_AIR_GAP;
+}
+```
+
+| Detalle | Por qué |
+|---------|---------|
+| `ACT_FLAG_AIR`, **no** `ACT_GROUP_AIRBORNE` | es exactamente el **complemento** del filtro que ya usa la condición de decidibilidad, así que cubre también las acciones de grupo STATIONARY/MOVING que se ejecutan en el aire (p.ej. `ACT_AIR_THROW_LAND`). Con el grupo quedarían fuera |
+| comparación **sin `+ 1`** | misma precondición que `MAXHOLD` (§12.3): `rl_state_tick()` incrementa `sFramesHeld` **antes** de llamar, el frame en curso ya está contado. Ahí hubo un off-by-one una vez, no se reintroduce |
+| `gRLAirHold == 0` ⇒ desactivado | el guard va primero y cortocircuita |
+| se OR-ea, no se prioriza | si `--air-hold > --max-hold` **gana el más restrictivo (`maxHold`)** y el hueco aéreo nunca se alcanza. `pc_main.c` lo avisa por `stderr` al arrancar. Con los defaults (4 y 12) salta primero el aéreo, que es lo correcto |
+
+#### Por qué el default es 4
+
+Un salto simple dura ~22 frames de vuelo (§12.9). Con `N = 4` el agente recibe ~5
+oportunidades de decidir por salto: suficiente para encadenar la pulsación aérea (que
+necesita una sola transición suelto→pulsado) y para elegir *cuándo* hacerla (dive
+temprano vs. ground pound al caer), sin volver a los 22 round-trips por salto que
+tendría `N = 1`. Es el compromiso entre expresividad y throughput; subirlo a 8 daría ~2
+decisiones por salto y bajarlo a 1 anularía el ahorro en el aire.
+
+#### Resultado medido (2026-12-09, headless, BoB `--level 9 --star 1`, `--speed 20`, `--max-hold 12 --air-hold 4`)
+
+Sondeo: `probe_frame_skip.py --input dive` (patrón nuevo; ver §12.9). Reproducido dos
+veces, idéntico frame a frame:
+
+```
+  39     211      1    1      IN   128.0 0x04000440   -   32.0  ACT_WALKING      DECIDABLE
+  40     215      4    4      IN   304.0 0x03000880 AIR   30.2  ACT_JUMP         AIR_GAP
+  41     219      4    4      IN   415.9 0x0188088A AIR   45.8  ACT_DIVE         AIR_GAP
+  42     223      4    4      IN   463.9 0x0188088A AIR   46.4  ACT_DIVE         AIR_GAP
+  ...
+  46     247     12   12      IN    -0.0 0x00880456   -   35.4  ACT_DIVE_SLIDE   MAXHOLD
+```
+
+- **El dive es alcanzable:** B mandada en el tic 41 (el primer tic con `ACT_FLAG_AIR` +
+  `AIR_GAP`, `framesHeld = 4`, `action = ACT_JUMP`) ⇒ la publicación siguiente trae
+  `action = 0x0188088A = ACT_DIVE`. ✅
+- **6/60 publicaciones con `ACT_FLAG_AIR`, las 6 con `AIR_GAP`** y `framesHeld == 4`
+  exacto en todas. Antes eran 0.
+- **Invariante `Δframe == framesHeld`: OK en el 100% de los 60 tics**, en las dos pasadas.
+- `MAXHOLD` sigue funcionando: 6 tics con `framesHeld == 12` exacto durante
+  `ACT_DIVE_SLIDE` / `act_id=0x186` (ambos no decidibles y **de suelo**, así que el
+  hueco aéreo no aplica y sale el tope duro).
+
+#### Trampa del sondeo: el dive exige `forwardVel > 28`
+
+El primer intento salió **`ACT_JUMP_KICK` (0x018008AC), no `ACT_DIVE`**, y no era un
+fallo del hueco aéreo: `src/game/mario_actions_airborne.c:110` es
+`set_mario_action(m, m->forwardVel > 28.0f ? ACT_DIVE : ACT_JUMP_KICK, 0)`. Con un salto
+parado (`forwardVel ≈ 0`) la B en el aire da patada, no plancha. Por eso el patrón
+`dive` del script mantiene el **stick adelante en todos los tics** y hace **40 tics de
+carrerilla** antes de saltar (`--run-tics`, `forwardVel` medido al pulsar A: **31.97**).
+
+La otra trampa, la ya documentada: `buttonPressed = button & (button ^ buttonDown)`, así
+que B solo cuenta en la transición suelto→pulsado. El patrón nunca manda B en dos tics
+seguidos (tras la B vuelve a stick-sin-botones).
+
+#### Consecuencia para los entornos Gymnasium futuros
+
+Con el hueco aéreo el agente **recibe tics en el aire donde solo un subconjunto de
+acciones tiene efecto** (B, Z, A sirven; el stick apenas, y nada de lo de suelo). Si un
+entorno quiere **enmascarar el espacio de acciones según si Mario está en el aire**, el
+campo **`inAir` ya se publica** en la shm (§9.8) y no hace falta ningún campo nuevo:
+basta leerlo del estado del tic. Alternativa sin máscara: dejar que la política aprenda
+qué acciones son no-ops en el aire, a costa de muestras.
