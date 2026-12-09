@@ -685,7 +685,7 @@ reason = 0;
 if (rl_is_dead(m))                         reason |= RL_PUB_DEAD;
 if (rl_is_star(m))                         reason |= RL_PUB_STAR;
 if (decidable)                             reason |= RL_PUB_DECIDABLE;
-if (sFramesHeld + 1 >= gRLMaxHold)         reason |= RL_PUB_MAXHOLD;
+if (sFramesHeld >= gRLMaxHold)             reason |= RL_PUB_MAXHOLD;
 return reason;
 ```
 
@@ -712,8 +712,20 @@ decidable = (group == ACT_GROUP_STATIONARY || group == ACT_GROUP_MOVING)
 | `!ACT_FLAG_AIR` (0x800) | hay acciones de grupo STATIONARY/MOVING que ocurren en el aire (p.ej. `ACT_AIR_THROW_LAND`) |
 | `!ACT_FLAG_ATTACKING` (0x800000) | deslizamientos y patadas en curso: no interrumpibles, decidir no sirve |
 
-`MAXHOLD` usa `sFramesHeld + 1` porque el `+1` cuenta el frame en curso: con
-`gRLMaxHold == N` se aguantan **exactamente N frames por acción** en el peor caso.
+**`MAXHOLD` y su precondición (ojo, aquí hubo un off-by-one).** La comparación es
+`sFramesHeld >= gRLMaxHold`, **sin `+ 1`**, porque `rl_state_tick()` incrementa
+`sFramesHeld` **antes** de llamar a `rl_hold_reason()`: el frame en curso ya está contado.
+Esa es la **precondición de la función** (documentada en `rl_state.c` y en `rl_state.h`), y
+hoy su único llamador es `rl_state_tick()`.
+
+Con el `+ 1` que tenía la primera versión, el frame en curso se contaba dos veces y el tope
+efectivo era `N - 1`: con `--max-hold 12` se publicaba con `framesHeld == 11`. Corregido
+el 2026-12-09. Extremos tras la corrección:
+
+| `gRLMaxHold` | Comportamiento |
+|--------------|----------------|
+| `1` | `sFramesHeld == 1 >= 1` en el primer frame del hold ⇒ **publica en todos los frames**, equivalente a no tener frame skip |
+| `N` | aguanta **exactamente N frames** y publica con **`framesHeld == N`** |
 
 ### 12.4 Helpers factorizados (y por qué)
 

@@ -570,6 +570,9 @@ void rl_state_publish(void) {
     rl_publish(RL_PUB_DISABLED);
 }
 
+// PRECONDICION: sFramesHeld ya cuenta el frame en curso (se llama DESPUES del
+// incremento de rl_state_tick()). Llamarla antes del incremento daria un tope
+// efectivo de gRLMaxHold + 1 frames. Hoy el unico llamador es rl_state_tick().
 uint32_t rl_hold_reason(void) {
     // Feature apagada, o encendida sin semaforos: se publica cada frame. El
     // segundo caso importa — sin --state-sync un lector hace polling y
@@ -617,10 +620,13 @@ uint32_t rl_hold_reason(void) {
         reason |= RL_PUB_DECIDABLE;
     }
 
-    // sFramesHeld ya incluye el frame actual cuando llamamos desde el tick, pero
-    // esta funcion puede llamarse tambien antes de incrementarlo: el "+ 1"
-    // cuenta el frame en curso. Con gRLMaxHold == 1 esto es cierto siempre.
-    if (sFramesHeld + 1 >= gRLMaxHold) {
+    // PRECONDICION: sFramesHeld YA incluye el frame en curso, porque
+    // rl_state_tick() lo incrementa ANTES de llamar aqui. Por eso la comparacion
+    // NO lleva "+ 1": con gRLMaxHold == N se aguantan exactamente N frames y se
+    // publica con framesHeld == N. Con gRLMaxHold == 1 el primer frame del hold
+    // ya cumple 1 >= 1, asi que se publica en todos los frames (equivalente al
+    // comportamiento sin frame skip).
+    if (sFramesHeld >= gRLMaxHold) {
         reason |= RL_PUB_MAXHOLD;
     }
 
@@ -638,8 +644,10 @@ void rl_state_tick(void) {
     rl_health_min_update();
 
     // Se incrementa ANTES de decidir, de modo que al publicar valga >= 1.
-    // Importa para el calculo de MAXHOLD: con gRLMaxHold == N se aguantan
-    // exactamente N frames por accion.
+    // Es la PRECONDICION de rl_hold_reason(): su comparacion de MAXHOLD es
+    // `sFramesHeld >= gRLMaxHold` sin "+ 1" justamente porque este incremento ya
+    // ha contado el frame en curso. Con gRLMaxHold == N se aguantan exactamente
+    // N frames por accion y se publica con framesHeld == N.
     if (sFramesHeld < 0xFFFFFFFFu) {
         sFramesHeld++;
     }

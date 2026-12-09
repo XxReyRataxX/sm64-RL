@@ -180,6 +180,10 @@ void rl_state_tick(void);
 
 // Devuelve el bitmask RL_PUB_* de razones para publicar ESTE frame, o 0 para
 // seguir aguantando la accion. Expuesta para poder sondearla/testearla.
+//
+// PRECONDICION: el contador interno de frames del hold ya tiene que incluir el
+// frame en curso, es decir que hay que llamarla DESPUES del incremento que hace
+// rl_state_tick(). Llamarla antes desplaza el tope de --max-hold en un frame.
 uint32_t rl_hold_reason(void);
 
 // munmap + shm_unlink (+ sem_close/sem_unlink en modo sync). Idempotente.
