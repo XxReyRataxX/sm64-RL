@@ -620,6 +620,13 @@ haya suelo debajo**, así que una coordenada fuera de la malla deja a Mario en u
 flotante permanente. Si se quiere la red de seguridad, omitir `--spawn-y` y dejar el
 auto-floor.
 
+> **REGLA DURA PARA SONDEOS Y ENTORNOS: no pasar `--spawn-y`.** Omitirla siempre y dejar
+> el auto-floor de `find_floor()`. Pasarla es lo que hizo que la primera tanda de sondeos
+> del frame skip midiera sobre Mario flotando o cayéndose — de ahí la queja de "Mario
+> aparece en otro nivel y con la Y altísima" (ver §12.10 y §12.12.0). Referencia de BoB:
+> el spawn canónico es `MARIO_POS(1, 135, -6558, 0, 6464)` (`levels/bob/script.c:101`),
+> **Y = 0**, y la Y de suelo típica de la zona de los postes es **768**.
+
 ### 11.6 `printf` está stubbeado en `pc_main.c`
 
 Trampa descubierta implementando esto: **`src/pc/pc_main.c:113` tiene un `#define printf`
@@ -905,7 +912,25 @@ Dos lecturas no obvias del log:
 - **`DECIDABLE|MAXHOLD` simultáneos** aparecen cuando el frame en que Mario toca suelo es
   justo el que agota el tope. Confirma que `publishReason` es un bitmask y no un enum.
 
-### 12.10 Casos límite sondeados (paso 4, con render)
+### 12.10 Casos límite sondeados — PRIMERA TANDA, PARCIALMENTE INVÁLIDA
+
+> **⚠ LEER §12.12 ANTES QUE ESTO.** Esta tanda se montó con **`--spawn-y` explícita**
+> (1500 / 1000) y, en el caso de la muerte, **en otro nivel (LLL, `--level 22`)**. Las
+> dos cosas están ahora prohibidas en los sondeos (ver la regla dura al principio de
+> §12.12): `--spawn-y` sin suelo debajo deja a Mario flotando o cayéndose, que es
+> exactamente la sensación de "Mario aparece en otro nivel y con la Y altísima" de la
+> que se quejó el usuario. Los casos **muerte** y **poste/`ACT_GROUP_AUTOMATIC`** se han
+> **vuelto a medir en BoB y sin `--spawn-y`** en §12.12; esos son los números válidos.
+> Lo de aquí se conserva solo como histórico.
+>
+> **Dato de esta tanda que además es FALSO:** "la vida se regenera estando quieto". En
+> tierra **no hay regeneración ninguna**: `update_mario_health()`
+> (`src/game/mario.c:1456-1495`) solo sube `health` con `healCounter > 0` (corazones,
+> monedas) o nadando cerca de la superficie; el resto del tiempo solo baja con
+> `hurtCounter`. Y hay un suelo duro: `if (m->health < 0x100) m->health = 0xFF`, así que
+> `health` se queda clavada en **0x00FF** al morir (es el valor que se ve en los logs).
+
+#### (histórico) Casos límite sondeados con render y `--spawn-y`
 
 Mismo script, con `--render` (funciona en WSLg, `DISPLAY=:0`) y los casos montados con
 `--input neutral` + `--extra-arg`. **Ojo con argparse: los extras hay que pasarlos con
@@ -1088,3 +1113,145 @@ entorno quiere **enmascarar el espacio de acciones según si Mario está en el a
 campo **`inAir` ya se publica** en la shm (§9.8) y no hace falta ningún campo nuevo:
 basta leerlo del estado del tic. Alternativa sin máscara: dejar que la política aprenda
 qué acciones son no-ops en el aire, a costa de muestras.
+
+### 12.12 Casos límite — SEGUNDA TANDA, la válida (BoB, sin `--spawn-y`)
+
+> 2026-12-09, tras el hueco aéreo. Sustituye a §12.10 para los casos de muerte y
+> `ACT_GROUP_AUTOMATIC`. Todo en **Bob-omb Battlefield (`--level 9 --star 1`)**, el
+> único nivel del TFG.
+
+#### 12.12.0 Reglas duras de cualquier sondeo (esto es lo que evita repetir el error)
+
+1. **Siempre `--level 9`.** Si un caso no es alcanzable en BoB, se reporta como "no
+   sondeable en BoB" y **no** se monta en otro nivel.
+2. **NUNCA pasar `--spawn-y`.** Omitirla deja el **auto-floor con `find_floor()`**
+   (§11.4), que es el único camino seguro. Con `--spawn-y` explícita no hay validación
+   de que haya suelo debajo: Mario se queda flotando en `ACT_IDLE` o cae, y el sondeo
+   mide sobre un estado roto. El spawn canónico de BoB es
+   `MARIO_POS(1, 135, -6558, 0, 6464)` (`levels/bob/script.c:101`), **Y = 0**.
+3. **X/Z dentro de la malla de BoB**, elegidas leyendo
+   `levels/bob/areas/1/collision.inc.c` / `macro.inc.c` / `script.c`, no a ojo.
+4. **Guarda de cordura en el script, antes de medir nada.** `probe_frame_skip.py`
+   imprime **siempre** la línea `[probe] spawn: pos=(...) yaw=... action=... inLevel=...
+   fVel=... health=...` y **aborta con código 3** (`TEST INVALIDO, guarda de cordura
+   del spawn`) si `inLevel == 0`, si la acción inicial es aérea o `ACT_FREEFALL`, o si
+   `|posY - --expect-y| > --expect-y-tol` (default 50). Así ya no se puede medir sobre
+   un spawn malo sin darse cuenta.
+5. **Trampa nueva documentada: el stick es RELATIVO A LA CÁMARA, no al yaw de Mario.**
+   Con `--spawn-yaw 180` en `(-4268, _, 5168)` y stick adelante, Mario **no** va hacia
+   el árbol que tiene delante: avanza en dirección ≈ `(+0.59, −0.81)` en (X, Z). Por eso
+   el script tiene `--show-xz`: se mide la dirección real y se recoloca el spawn para que
+   la trayectoria pase por el objetivo. Sin esto, el primer intento de agarrar el árbol
+   falló pasando 800 unidades al lado.
+
+#### 12.12.1 Muerte en BoB ✅ (Chain Chomp, sin `--spawn-y`)
+
+El Chain Chomp de BoB (`macro_chain_chomp` @ `(260, 735, 1920)`) es la **única fuente de
+daño repetible y scripteable** que se encontró en el nivel: pega **0x300 por embestida**
+(3 segmentos) y vuelve a embestir sola. Mario parado a ~140 unidades (`--spawn-x 260
+--spawn-z 2060`, Y por auto-floor = 768) muere en ~400 frames sin tocar el mando.
+
+**Pasada que de verdad demuestra que el hold NO esconde la muerte** (`--max-hold 60
+--air-hold 0`, headless, `--speed 20`; Mario salta en el sitio para que el golpe fatal le
+pille en el aire, que es un estado **no decidible**):
+
+```
+  70     379     22   22      IN 0x0280 0x0280   768.0 0x04000470   -   ACT_JUMP_LAND   DECIDABLE
+  71     380      1    1      IN 0x0280 0x0280   768.0 0x04000470   -   ACT_JUMP_LAND   DECIDABLE
+  72     395     15   15      IN 0x00FF 0x00FF  1128.0 0x010208B2 AIR   (HARD_FWD_AIR_KB) DEAD
+```
+
+- `framesHeld = 15` **con un presupuesto de 60**: el hold se corta en el frame exacto en
+  que `health` cruza por debajo de `0x100` (queda en `0x00FF`), no espera al tope. ✅
+- La acción es `0x010208B2 = ACT_HARD_FORWARD_AIR_KB` (grupo AIRBORNE, **no** decidible)
+  y `--air-hold 0`, así que sin el bit `DEAD` ese hold habría seguido hasta 60.
+- `publishReason = DEAD` **solo** (ni DECIDABLE ni MAXHOLD).
+- Invariante `Δframe == framesHeld`: OK en los 73 tics.
+
+Con los **defaults** (`--max-hold 12 --air-hold 4`) y Mario quieto, la muerte llega en
+`ACT_HARD_BACKWARD_GROUND_KB` (`0x00020460`), que **es decidible** (grupo MOVING, sin AIR
+ni ATTACKING), así que se publicaba cada frame y el tic de la muerte sale con
+`framesHeld = 1` y `publishReason = DECIDABLE|DEAD`. También correcto, pero **no prueba
+nada sobre el hold**: de ahí la pasada de arriba.
+
+Lo que **no** funcionó para matar en BoB (números crudos, por si alguien lo reintenta):
+
+| Intento (sin `--spawn-y`, Mario quieto) | Resultado |
+|---|---|
+| 11 bob-ombs en anillo de 600-900 u sobre el spawn canónico, 400 tics | **una sola** explosión: `0x880 → 0x680` (−0x200) en el tic 31; las otras 10 no llegan nunca. 0 muertes |
+| 11 bob-ombs en línea sobre la trayectoria de marcha, `--input forward`, 600 tics | **cero** impactos, `health = 0x880` todo el rato (Mario acabó empujando contra geometría, `fVel ≈ −0.6`) |
+| Chain Chomp a 280 u (`--spawn-z 2200`), 200 tics | **un** impacto `0x880 → 0x580` (−0x300) y luego nada: el retroceso le saca de alcance |
+| Chain Chomp a 140 u (`--spawn-z 2060`) | ✅ **muere**: `0x880 → 0x00FF` en ~400 frames |
+
+#### 12.12.2 `ACT_GROUP_AUTOMATIC` en BoB ✅ (árbol de `(-4268, 0, 4768)`, sin `--spawn-y`)
+
+Es el **test de la salida de emergencia**: `ACT_HOLDING_POLE` no termina solo, así que sin
+`MAXHOLD` el episodio se colgaría para siempre. Montaje: spawn en
+`(-4563, _, 5173)` con `--spawn-yaw 180` (auto-floor ⇒ Y = 0) y patrón nuevo
+`--input pole` (corre y alterna A hasta agarrar algo del grupo AUTOMATIC, y **después
+suelta todo el input para siempre**). `--max-hold 30 --air-hold 4`.
+
+```
+   8     201      4    4   AIR  21.6   -4388/4828  ACT_DOUBLE_JUMP     AIR_GAP
+   9     231     30   30     -   0.0   -4268/4768  ACT_CLIMBING_POLE   MAXHOLD
+  10     261     30   30     -   0.0   -4268/4768  ACT_HOLDING_POLE    MAXHOLD
+  ...   (tics 10..24 idénticos: ACT_HOLDING_POLE, framesHeld == 30 clavado)
+```
+
+- Mario agarra el árbol (`ACT_CLIMBING_POLE 0x00100343` → `ACT_HOLDING_POLE 0x08100340`,
+  ambos grupo `0x140 = ACT_GROUP_AUTOMATIC`).
+- **16 tics salen por `MAXHOLD` con `framesHeld == 30` exacto** y `Δframe == framesHeld`
+  en los 25 tics: **el episodio no se cuelga**. ✅
+- No se consiguió un **ledge grab** scripteado; el poste/árbol cubre el mismo criterio
+  (grupo AUTOMATIC que no termina solo) y además es reproducible, así que se usó ese.
+
+#### 12.12.3 `--air-hold 0` ✅ (vuelve al comportamiento anterior)
+
+`--input jump-alt --max-hold 60 --air-hold 0 --ticks 30`, spawn canónico (sin ningún
+`--spawn-*`), headless `--speed 20`:
+
+- **0/30 publicaciones con `ACT_FLAG_AIR`** y **0/30 con `AIR_GAP`**.
+- `framesHeld` por salto: **22** (simple, `ACT_JUMP_LAND`) y **27** (doble,
+  `ACT_DOUBLE_JUMP_LAND`), 0 tics por `MAXHOLD`.
+- Es **exactamente** la tabla de §12.9 antes de que existiera el hueco aéreo: el flag a 0
+  restaura el comportamiento previo bit a bit. ✅
+
+#### 12.12.4 `--air-hold 20 > --max-hold 12` ✅ (gana el más restrictivo)
+
+- Aviso al arrancar: `[rl_state] --air-hold 20 > --max-hold 12: gana el mas restrictivo
+  (maxHold), el hueco aereo nunca se alcanza`.
+- Medido: **0/20 publicaciones con `AIR_GAP`**; 10/20 salen por `MAXHOLD` con
+  `framesHeld == 12` exacto (y 10 de esas publicaciones **sí** son aéreas: el tope duro
+  corta el vuelo a los 12 frames, simplemente no es el hueco aéreo quien lo hace). ✅
+
+#### 12.12.5 Estrella ❌ sigue sin sondear (y no se va a forzar)
+
+Las seis estrellas de BoB exigen derrotar a King Bob-omb, ganar la carrera del Koopa,
+usar el cañón o juntar 8 monedas rojas repartidas por todo el nivel: nada de eso se
+alcanza con input scripteado sin un agente entrenado, y **la regla de no salir de BoB
+impide montarlo en otro nivel**. Se deja explícitamente sin verificar. Lo que sí se puede
+afirmar por lectura de código es lo de siempre: `STAR` recorre **el mismo camino** que
+`DEAD` en `rl_hold_reason()` (mismo `action_in_set()` sobre otro set, mismo OR, misma
+posición), y `DEAD` está ahora medido **cortando el hold a 15 de 60 frames** (§12.12.1).
+
+#### 12.12.6 Pasadas con render (solo para mirar, no son la medida)
+
+Los números que valen son los headless de arriba. Para que el usuario viese el
+comportamiento se repitieron **dos** casos con `--render --speed 2 --step-timeout 60`
+(WSLg, `DISPLAY=:0`): el **árbol/`MAXHOLD`** y la **muerte por Chain Chomp**. Resultado:
+**idénticos tic a tic y frame a frame a las pasadas headless** (mismos `frame`, `framesHeld`,
+`action` y `publishReason`; el log de render del árbol y el headless son byte a byte el
+mismo salvo la cabecera). Con `--speed 2` y `--step-timeout 60` **no hubo ningún timeout**;
+el recordatorio de §12.10 sigue vigente: con render el timeout derivado (30 fps nominales)
+es optimista y hay que subir `--step-timeout` a mano.
+
+#### 12.12.7 Patrones de input nuevos en `probe_frame_skip.py`
+
+| Patrón | Qué hace | Para qué |
+|--------|----------|----------|
+| `fwd-jump-alt` | stick adelante siempre + A alternado | meterse en un árbol/poste o en una cornisa |
+| `pole` | `fwd-jump-alt` hasta entrar en `ACT_GROUP_AUTOMATIC`, luego **neutro para siempre** | test de la salida de emergencia por `MAXHOLD` |
+| `dive` | carrerilla (`--run-tics`) + A + B en el primer tic `AIR`+`AIR_GAP` | §12.11 |
+
+Flags nuevos: `--air-hold`, `--run-tics`, `--expect-y` / `--expect-y-tol` (guarda de
+cordura), `--show-xz` (dirección real de marcha).

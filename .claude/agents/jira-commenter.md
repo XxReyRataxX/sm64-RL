@@ -6,7 +6,7 @@ description: >
   relative to master, and posts a comment to that Jira ticket.
   Use for: posting progress updates, closing summaries, or change logs to Jira
   tickets automatically from the current branch.
-model: claude-sonnet-4-5
+model: claude-sonnet-5-5
 tools:
   - Bash
   - mcp__f2552ef6-3234-41d8-87a2-58ddf4a1fb06__addOrEditJiraIssueComment

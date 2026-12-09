@@ -155,6 +155,8 @@ _AIR_ACTIONS = {
 ACT_DIVE = 0x0188088A
 
 ACT_FLAG_AIR = 0x00000800
+ACT_GROUP_MASK = 0x000001C0
+ACT_GROUP_AUTOMATIC = 0x00000140
 
 
 def pub_names(reason: int) -> str:
@@ -199,16 +201,31 @@ def main() -> int:
                          'el timeout derivado usa los 30 fps NOMINALES, y un '
                          'render lento (WSLg) tarda mas que eso por frame')
     ap.add_argument('--input', default='jump-alt',
-                    choices=['jump-alt', 'neutral', 'forward', 'dive'],
+                    choices=['jump-alt', 'neutral', 'forward', 'dive',
+                             'fwd-jump-alt', 'pole'],
                     help='patron de input: jump-alt alterna A/neutro (default), '
                          'neutral no pulsa nada, forward mantiene el stick arriba, '
-                         'dive corre, salta y pulsa B en el primer tic AIR+AIR_GAP')
+                         'dive corre, salta y pulsa B en el primer tic AIR+AIR_GAP, '
+                         'fwd-jump-alt corre hacia delante y alterna A/neutro '
+                         '(para meterse en un arbol/poste o en una cornisa), '
+                         'pole = fwd-jump-alt hasta agarrar un estado del grupo '
+                         'AUTOMATIC y luego neutro para siempre (test de la '
+                         'salida de emergencia por MAXHOLD)')
     ap.add_argument('--run-tics', type=int, default=40,
                     help='patron dive: tics de carrerilla antes de saltar. El '
                          'dive exige forwardVel > 28 (si no sale ACT_JUMP_KICK)')
     ap.add_argument('--extra-arg', action='append', default=[], dest='extra_arg',
                     help='argumento crudo extra para el binario (repetible); '
                          'para --spawn-*, --enemy, etc.')
+    ap.add_argument('--expect-y', type=float, default=None,
+                    help='GUARDA DE CORDURA: altura del suelo esperada en el '
+                         'spawn. Si |posY - expect| > --expect-y-tol el sondeo '
+                         'se ABORTA en vez de medir sobre un spawn roto')
+    ap.add_argument('--expect-y-tol', type=float, default=50.0)
+    ap.add_argument('--show-xz', action='store_true',
+                    help='anade columnas posX/posZ al log (para comprobar hacia '
+                         'donde se mueve Mario: el stick es RELATIVO A LA CAMARA, '
+                         'no al yaw de Mario)')
     ap.add_argument('--stop-on', default='',
                     help='corta el bucle en el primer tic cuyo publishReason '
                          'contenga este bit: DEAD|STAR|NOT_IN_LEVEL')
@@ -255,6 +272,7 @@ def main() -> int:
     # asi que B solo cuenta en la TRANSICION suelto->pulsado: por eso el tic
     # anterior al de la B tiene que ir SIN B (aqui va neutro o solo A). Si no,
     # el dive no saldria y parecerian fallar el diseno y no el sondeo.
+    grabbed = False
     dive = {'jumped': False, 'b_tic': None, 'b_state': None, 'seen': None,
             'air_gap_tic': None, 'jump_vel': None}
 
@@ -269,10 +287,39 @@ def main() -> int:
         s = conn.wait_for_level()
         print(f'[probe] nivel cargado en {conn.warmup_steps} frames '
               f'(frame={s["frame"]}, action=0x{s["action"]:08X})')
+
+        # --- GUARDA DE CORDURA DEL SPAWN ----------------------------------
+        # Los sondeos de la primera tanda midieron sobre spawns rotos (X/Z
+        # fuera de la malla de BoB y --spawn-y explicita => find_floor NULL =>
+        # Mario flotando o cayendose al fallback del warp). Esto lo hace
+        # imposible: se imprime SIEMPRE el estado inicial y se ABORTA si no es
+        # un estado de suelo dentro del nivel.
+        # REGLA: nunca pasar --spawn-y; omitirla deja el auto-floor de
+        # find_floor(), que es el unico camino seguro.
+        print(f'[probe] spawn: pos=({s["pos0"]:.1f}, {s["pos1"]:.1f}, '
+              f'{s["pos2"]:.1f}) yaw={s["faceAngle1"]} '
+              f'action=0x{s["action"]:08X} ({act_name(s["action"])}) '
+              f'inLevel={s["inLevel"]} fVel={s["forwardVel"]:.2f} '
+              f'health=0x{s["health"]:04X}')
+        guard = []
+        if not s['inLevel']:
+            guard.append('inLevel == 0')
+        if s['action'] & ACT_FLAG_AIR:
+            guard.append(f'la accion inicial es AEREA (0x{s["action"]:08X})')
+        if (s['action'] & 0x1FF) == 0x08C:
+            guard.append('la accion inicial es ACT_FREEFALL (Mario cayendo)')
+        if args.expect_y is not None and abs(s['pos1'] - args.expect_y) > args.expect_y_tol:
+            guard.append(f'posY {s["pos1"]:.1f} != {args.expect_y:.1f} '
+                         f'+-{args.expect_y_tol:.0f} (spawn fuera del suelo)')
+        if guard:
+            print('[probe] TEST INVALIDO, guarda de cordura del spawn: '
+                  + '; '.join(guard))
+            return 3
         print()
         print(f'{"tic":>4} {"frame":>7} {"dframe":>6} {"held":>4} {"in":>7} '
               f'{"hp":>5} {"hpMin":>5} {"posY":>9} '
-              f'{"action":>10} {"air":>3} {"fVel":>6}  {"act_name":<24} publishReason')
+              f'{"action":>10} {"air":>3} {"fVel":>6} '
+              f'{"posX/posZ" if args.show_xz else "":>17}  {"act_name":<24} publishReason')
         print('-' * 140)
 
         prev_frame = s['frame']
@@ -300,6 +347,15 @@ def main() -> int:
                     dive['b_state'] = dict(s)
                 else:
                     bits = forward                   # A y B sueltos
+            elif args.input == 'fwd-jump-alt':
+                bits = fwd_jump if tic % 2 == 0 else forward
+            elif args.input == 'pole':
+                # Una vez agarrado el poste/arbol se suelta TODO el input: el
+                # estado del grupo AUTOMATIC no termina solo, asi que la unica
+                # salida posible es RL_PUB_MAXHOLD.
+                if (s['action'] & ACT_GROUP_MASK) == ACT_GROUP_AUTOMATIC:
+                    grabbed = True
+                bits = neutral if grabbed else (fwd_jump if tic % 2 == 0 else forward)
             else:
                 bits = jump if tic % 2 == 0 else neutral
             conn.send_action(bits)
@@ -320,8 +376,9 @@ def main() -> int:
                   f'{s["pos1"]:>9.1f} '
                   f'0x{s["action"]:08X} '
                   f'{"AIR" if s["action"] & ACT_FLAG_AIR else "-":>3} '
-                  f'{s["forwardVel"]:>6.1f}  '
-                  f'{act_name(s["action"]):<24} {pub_names(s["publishReason"])}')
+                  f'{s["forwardVel"]:>6.1f} '
+                  + (f'{s["pos0"]:>8.0f}/{s["pos2"]:<8.0f} ' if args.show_xz else '')
+                  + f' {act_name(s["action"]):<24} {pub_names(s["publishReason"])}')
 
             if args.input == 'dive' and dive['b_tic'] is not None \
                     and dive['seen'] is None and s['action'] == ACT_DIVE:
