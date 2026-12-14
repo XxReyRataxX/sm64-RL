@@ -354,6 +354,7 @@ def run_training(algo_name: str, idx: int, args: argparse.Namespace,
     no hay una función por algoritmo.
     """
     import gymnasium as gym
+    from stable_baselines3.common.monitor import Monitor
 
     from gymnasium_env.agents import SB3Algorithm
 
@@ -364,11 +365,19 @@ def run_training(algo_name: str, idx: int, args: argparse.Namespace,
     env = gym.make(args.env, shm_name=shm_name, game_binary=args.binary,
                     render_mode='human' if args.render else None,
                     warmup_max_steps=args.warmup_max_steps)
+
+    # Monitor + TensorBoard son genéricos: cualquier combinación agente/algoritmo
+    # cae en la misma carpeta de logs, da igual qué `--env`/`--algo` se use.
+    run_log_dir = os.path.join(args.log_dir, args.shm_prefix)
+    os.makedirs(run_log_dir, exist_ok=True)
+    env = Monitor(env, filename=os.path.join(run_log_dir, f'{algo_name}_{idx}'))
+
     try:
         emit('ready', inst=idx, shm=shm_name)
-        log(f'[inst {idx}] shm={shm_name} env={args.env} algo={algo_name}')
+        log(f'[inst {idx}] shm={shm_name} env={args.env} algo={algo_name} '
+            f'logs={run_log_dir}')
 
-        alg = SB3Algorithm(algo_cls, env, verbose=1)
+        alg = SB3Algorithm(algo_cls, env, verbose=1, tensorboard_log=run_log_dir)
         if args.mode == 'train':
             alg.learn(total_timesteps=args.timesteps)
         else:
@@ -442,6 +451,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--timesteps', type=int, default=100_000,
                    help='total_timesteps de entrenamiento para --algo ppo/dqn '
                         '(--mode train); "connect" no lo usa')
+    p.add_argument('--log-dir', default='logs/runs',
+                   help='carpeta para los logs de Monitor/TensorBoard de '
+                        '--algo ppo/dqn (una subcarpeta por --shm-prefix); '
+                        '"connect" no lo usa')
     p.add_argument('--max-steps', type=int, default=0,
                    help='frames por instancia; <= 0 significa hasta "Stop all"')
     p.add_argument('--warmup-max-steps', type=int, default=1800,
