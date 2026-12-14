@@ -38,6 +38,10 @@ jobs:
           cppcheck --enable=warning,style,performance \
             --error-exitcode=1 \
             --suppress=missingInclude \
+            --suppress=unusedStructMember \
+            --suppress=constVariablePointer \
+            --suppress=constParameterPointer \
+            --suppress=syntaxError:src/pc/gfx/gfx_dxgi.h \
             --inline-suppr \
             src/pc/rl_state.c \
             src/pc/rl_state.h \

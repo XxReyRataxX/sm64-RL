@@ -49,7 +49,6 @@ import time
 
 from gymnasium_env.envs.sm64_connection import SM64Connection
 
-
 # ---------------------------------------------------------------------------
 # Spawn overrides — flags que cablean --spawn-* del binario C a la línea de
 # comandos de cada instancia. El binario acepta `--spawn-x`, `--spawn-y`

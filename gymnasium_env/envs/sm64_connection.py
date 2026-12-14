@@ -7,10 +7,10 @@ Protocolo (modo --state-sync):
 
 Dependencia: pip install posix-ipc
 """
+import mmap
 import struct
 import subprocess
 import time
-import mmap
 
 import posix_ipc
 

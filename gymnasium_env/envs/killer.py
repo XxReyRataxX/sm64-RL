@@ -17,12 +17,11 @@ Observation space - Box(96,) float32 normalizado aprox a [-1, 1]
   Enemigos (16 slots x 5 features = 80):
     type/6, active, min(dist/10000, 1), sin(angle), cos(angle)
 """
-import numpy as np
 import gymnasium as gym
+import numpy as np
 from gymnasium import spaces
 
-from gymnasium_env.envs.sm64_connection import SM64Connection, RL_MAX_ENEMIES
-from gymnasium_env.envs.sm64_actions import encode_action
+from gymnasium_env.envs.sm64_connection import RL_MAX_ENEMIES, SM64Connection
 
 MARIO_OBS_DIM   = 16
 ENEMY_FEATS     = 5
