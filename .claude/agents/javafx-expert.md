@@ -6,7 +6,7 @@ description: >
   to avoid repetitive token-heavy code generation, and admits knowledge gaps openly.
   Use for: new JavaFX views, FXML design, CSS theming, controllers, animations,
   SceneBuilder layout, Maven/Gradle JavaFX setup, component scaffolding.
-model: claude-opus-5
+model: claude-opus-4.6
 tools:
   - Bash
   - Read
