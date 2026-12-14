@@ -18,3 +18,18 @@ dependencies = [
   "stable-baselines3>=2.3.0",
   "torch>=2.0",
 ]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+warn_unused_imports = true
+warn_return_any = true
+disallow_untyped_defs = false

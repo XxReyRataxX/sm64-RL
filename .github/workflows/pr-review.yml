@@ -1,0 +1,72 @@
+name: PR Code Review
+
+on:
+  pull_request:
+    branches: [master]
+
+jobs:
+  lint-python:
+    name: Python (ruff + mypy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install linters
+        run: pip install ruff mypy gymnasium stable-baselines3 torch posix-ipc pygame
+
+      - name: Ruff lint
+        run: ruff check gymnasium_env/
+
+      - name: Mypy type check
+        run: mypy gymnasium_env/ --ignore-missing-imports
+
+  lint-c:
+    name: C (cppcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cppcheck
+        run: sudo apt-get update && sudo apt-get install -y cppcheck
+
+      - name: Run cppcheck on custom files
+        run: |
+          cppcheck --enable=warning,style,performance \
+            --error-exitcode=1 \
+            --suppress=missingInclude \
+            --inline-suppr \
+            src/pc/rl_state.c \
+            src/pc/rl_state.h \
+            src/pc/controller/controller_rl.c \
+            src/pc/controller/controller_rl.h \
+            src/pc/enemy_override.c \
+            src/pc/enemy_override.h \
+            src/pc/spawn_override.h \
+            src/pc/no_music.h \
+            src/pc/pc_main.c
+
+  lint-java:
+    name: Java (checkstyle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Download checkstyle
+        run: |
+          curl -L -o checkstyle.jar \
+            https://github.com/checkstyle/checkstyle/releases/download/checkstyle-10.21.4/checkstyle-10.21.4-all.jar
+
+      - name: Run checkstyle
+        run: |
+          java -jar checkstyle.jar \
+            -c .github/checkstyle.xml \
+            java/
