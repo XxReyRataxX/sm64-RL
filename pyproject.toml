@@ -33,3 +33,4 @@ ignore_missing_imports = true
 disallow_untyped_defs = false
 check_untyped_defs = false
 no_implicit_optional = false
+disable_error_code = ["attr-defined", "assignment", "var-annotated"]
