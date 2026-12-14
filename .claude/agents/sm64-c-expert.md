@@ -8,7 +8,7 @@ description: >
   Use for: adding/modifying CLI args parsed in pc_main.c, exposing new C globals,
   wiring game-state data to the Java launcher, debugging make errors, patching
   level/physics/RL-related C files, and any C↔Java bridge work.
-model: claude-opus-4.6
+model: claude-opus-4-8
 tools:
   - Bash
   - Read
