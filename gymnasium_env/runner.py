@@ -40,12 +40,14 @@ Códigos de salida: 0 ok · 1 error de ejecución · 2 error de uso/entorno.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import signal
 import sys
 import threading
 import time
+from functools import partial
 
 from gymnasium_env.envs.sm64_connection import SM64Connection
 
@@ -327,9 +329,63 @@ def run_connect(idx: int, args: argparse.Namespace, stop: threading.Event) -> No
         conn.close()
 
 
+# ---------------------------------------------------------------------------
+# --algo ppo/dqn/... — entrenamiento genérico vía la interfaz Algorithm (ST-77)
+# ---------------------------------------------------------------------------
+
+# Nombre de --algo -> (módulo, clase) de Stable-Baselines3. Importación
+# perezosa (dentro de run_training): así "--algo connect" no paga el coste de
+# cargar torch, y añadir un algoritmo nuevo es una entrada aquí, no una
+# función run_xxx por combinación agente/algoritmo.
+_SB3_ALGO_CLASSES = {
+    'ppo': ('stable_baselines3', 'PPO'),
+    'dqn': ('stable_baselines3', 'DQN'),
+}
+
+
+def run_training(algo_name: str, idx: int, args: argparse.Namespace,
+                  stop: threading.Event) -> None:
+    """Entrena/ejecuta `--env` con el algoritmo `algo_name` vía SB3Algorithm.
+
+    Agente (qué entorno) y algoritmo (cómo aprende) son ejes independientes:
+    el entorno lo decide `--env` (registrado en gymnasium_env/__init__.py vía
+    `gymnasium.register`), el algoritmo lo decide esta función a través de
+    `_SB3_ALGO_CLASSES`. Esta función es la misma para cualquier combinación;
+    no hay una función por algoritmo.
+    """
+    import gymnasium as gym
+
+    from gymnasium_env.agents import SB3Algorithm
+
+    mod_name, cls_name = _SB3_ALGO_CLASSES[algo_name]
+    algo_cls = getattr(importlib.import_module(mod_name), cls_name)
+
+    shm_name = f'{args.shm_prefix}_{idx}'
+    env = gym.make(args.env, shm_name=shm_name, game_binary=args.binary,
+                    render_mode='human' if args.render else None,
+                    warmup_max_steps=args.warmup_max_steps)
+    try:
+        emit('ready', inst=idx, shm=shm_name)
+        log(f'[inst {idx}] shm={shm_name} env={args.env} algo={algo_name}')
+
+        alg = SB3Algorithm(algo_cls, env, verbose=1)
+        if args.mode == 'train':
+            alg.learn(total_timesteps=args.timesteps)
+        else:
+            # TODO: convención de ruta de checkpoint para --mode eval (tarea
+            # futura; aún no decidido dónde se guardan/cargan los modelos).
+            raise NotImplementedError(
+                '--mode eval todavía no está implementado para --algo ppo/dqn')
+
+        emit('instance_done', inst=idx, algo=algo_name, mode=args.mode)
+    finally:
+        env.close()
+
+
 ALGOS = {
     'connect': run_connect,
-    # Engancha aquí tus algoritmos: 'ppo': run_ppo, 'dqn': run_dqn, ...
+    'ppo':     partial(run_training, 'ppo'),
+    'dqn':     partial(run_training, 'dqn'),
 }
 
 
@@ -383,6 +439,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--episodes', type=int, default=0,
                    help='parte del contrato con Java, para los algoritmos; '
                         '"connect" no lo usa')
+    p.add_argument('--timesteps', type=int, default=100_000,
+                   help='total_timesteps de entrenamiento para --algo ppo/dqn '
+                        '(--mode train); "connect" no lo usa')
     p.add_argument('--max-steps', type=int, default=0,
                    help='frames por instancia; <= 0 significa hasta "Stop all"')
     p.add_argument('--warmup-max-steps', type=int, default=1800,
