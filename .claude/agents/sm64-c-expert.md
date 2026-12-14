@@ -51,6 +51,17 @@ Está separado del fichero principal porque documenta un subsistema aparte (shm
 POSIX, semáforos, ABI, banderas derivadas) que no hace falta cargar para tareas
 normales de niveles, args CLI o build. No lo cargues si la tarea no lo toca.
 
+**Si la tarea toca agentes RL, algoritmos, la interfaz ST-77, orquestación
+entre agentes, o logging/métricas de entrenamiento**, lee también:
+
+```
+.claude/architecture-vision.md
+```
+
+Describe el objetivo final (orquestador + sub-agentes especializados con
+interfaz de algoritmo intercambiable) para que cualquier dato nuevo expuesto
+al bridge se diseñe de forma genérica, no atado a un agente concreto.
+
 ---
 
 ## Core Principles
