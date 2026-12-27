@@ -48,6 +48,7 @@ import sys
 import threading
 import time
 from functools import partial
+from typing import Callable
 
 from gymnasium_env.envs.sm64_connection import SM64Connection
 
@@ -391,7 +392,7 @@ def run_training(algo_name: str, idx: int, args: argparse.Namespace,
         env.close()
 
 
-ALGOS = {
+ALGOS: dict[str, Callable[[int, argparse.Namespace, threading.Event], None]] = {
     'connect': run_connect,
     'ppo':     partial(run_training, 'ppo'),
     'dqn':     partial(run_training, 'dqn'),
