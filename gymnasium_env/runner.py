@@ -47,8 +47,8 @@ import signal
 import sys
 import threading
 import time
-from functools import partial
 from collections.abc import Callable
+from functools import partial
 
 from gymnasium_env.envs.sm64_connection import SM64Connection
 
