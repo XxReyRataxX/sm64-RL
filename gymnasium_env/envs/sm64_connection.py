@@ -12,6 +12,7 @@ import struct
 import subprocess
 import time
 
+import numpy as np
 import posix_ipc
 
 # ---------------------------------------------------------------------------
@@ -24,28 +25,26 @@ import posix_ipc
 # int32  numCoins, health, floorAngle
 # uint32 flags, input
 # uint8  isDead, starCollected, inLevel, inAir
-# uint32 numEnemies
-# RLEnemy enemies[RL_MAX_ENEMIES]   <- 16 slots x 28 bytes
-# uint32 framesHeld, publishReason  <- metadatos del frame skip (hold)
+# uint32 polarGrid[8][3][4]         <- rejilla polar de enemigos (96 celdas)
+# float  distToNearestEnemy          <- distancia XZ al enemigo mas cercano
+# uint32 numEnemiesInRadius          <- cuantos enemigos caen dentro del radio
+# uint32 framesHeld, publishReason   <- metadatos del frame skip (hold)
 # int32  healthMin
-# uint32 actionBits                 <- unico campo que escribe Python, siempre ultimo
+# uint32 actionBits                  <- unico campo que escribe Python, ultimo
 #
-# struct RLEnemy (28 bytes, 'BBxx3ffiI'):
-#   uint8  type       0=vacio 1=goomba 2=koopa 3=koopa_the_quick
-#                     4=chain_chomp 5=king_bobomb 6=bobomb
-#   uint8  active     1 si activeFlags != ACTIVE_FLAG_DEACTIVATED
-#   uint8  _pad[2]
-#   float  pos[3]
-#   float  distToMario
-#   int32  angleToMario   (s16) angulo enemigo->Mario menos faceAngle[1] de Mario
-#   uint32 action         oAction del objeto
+# La rejilla polar sustituye al array RLEnemy[16] anterior (version 4). Es un
+# tensor de forma (sectores=8, anillos=3, tipos=4) con CONTEO entero de
+# enemigos por celda:
+#   - sector: 45 grados cada uno, ROTADO por faceAngle[1] de Mario, de forma
+#     que sector 0 = delante de Mario.
+#   - anillo: [0, 500) / [500, 1000) / [1000, 2000) unidades SM64 en XZ.
+#   - tipo:   0=Goomba, 1=Bobomb(negro), 2=ChainChomp, 3=KingBobomb.
+# Los Bob-omb rosa (NPC amistoso) y cualquier otro behavior quedan fuera.
+# distToNearestEnemy vale RL_POLAR_RADIUS_MAX (2000.0) cuando no hay ninguno
+# dentro del radio; numEnemiesInRadius es el conteo total dentro del radio.
 #
-# Los slots vienen ORDENADOS por distToMario ascendente (slot 0 = mas cercano) y
-# numEnemies dice cuantos son validos. numEnemies == RL_MAX_ENEMIES significa
-# "16 o mas enemigos presentes": solo se exponen los 16 mas cercanos.
-#
-# framesHeld / publishReason / healthMin (version 4) describen cuanto avanzo el
-# juego desde la publicacion anterior y por que se publico este frame.
+# framesHeld / publishReason / healthMin describen cuanto avanzo el juego
+# desde la publicacion anterior y por que se publico este frame.
 # framesHeld >= 1 SIEMPRE (invariante del ABI). Con el frame skip apagado el
 # juego publica cada frame: framesHeld == 1 y publishReason == PUB_DISABLED.
 # publishReason es un bitmask (PUB_*), no un enum: pueden darse varias razones.
@@ -57,19 +56,19 @@ import posix_ipc
 # cambio de campos obliga a bumpear RL_STATE_VERSION / SHM_VERSION y a tocar
 # ambos lados EN EL MISMO COMMIT.
 # ---------------------------------------------------------------------------
-RL_MAX_ENEMIES = 16          # RL_MAX_ENEMIES en src/pc/rl_state.h
 
-ENEMY_FMT  = 'BBxx3ffiI'     # sin '<': se concatena dentro de SHM_FMT
-ENEMY_SIZE = struct.calcsize('<' + ENEMY_FMT)   # 28
+# Dimensiones de la rejilla polar (deben coincidir con src/pc/rl_polar_grid.h).
+RL_POLAR_SECTORS = 8
+RL_POLAR_RINGS   = 3
+RL_POLAR_TYPES   = 4
+RL_POLAR_CELLS   = RL_POLAR_SECTORS * RL_POLAR_RINGS * RL_POLAR_TYPES   # 96
+RL_POLAR_RADIUS_MAX = 2000.0
 
-# Valores de RLEnemy.type (RL_ENEMY_* en src/pc/rl_state.h)
-ENEMY_TYPE_NONE            = 0
-ENEMY_TYPE_GOOMBA          = 1
-ENEMY_TYPE_KOOPA           = 2
-ENEMY_TYPE_KOOPA_THE_QUICK = 3
-ENEMY_TYPE_CHAIN_CHOMP     = 4
-ENEMY_TYPE_KING_BOBOMB     = 5
-ENEMY_TYPE_BOBOMB          = 6
+# Tipos de enemigo en la rejilla (RLEnemyType en src/pc/rl_polar_grid.h).
+ENEMY_TYPE_GOOMBA      = 0
+ENEMY_TYPE_BOBOMB      = 1
+ENEMY_TYPE_CHAIN_CHOMP = 2
+ENEMY_TYPE_KING_BOBOMB = 3
 
 # Bitmask de publishReason (RL_PUB_* en src/pc/rl_state.h)
 PUB_DECIDABLE    = 1 << 0   # Mario esta en un estado en que decidir importa
@@ -81,13 +80,15 @@ PUB_DISABLED     = 1 << 5   # frame skip apagado: se publica cada frame
 PUB_AIR_GAP      = 1 << 6   # hueco de decision en el aire (--air-hold N)
 
 _HEAD_FMT = '<IIIfffffffiiiIIIIiiiIIBBBB'   # hasta inAir incluido
-SHM_FMT  = _HEAD_FMT + 'I' + ENEMY_FMT * RL_MAX_ENEMIES + 'IIi' + 'I'
-SHM_SIZE = struct.calcsize(SHM_FMT)
+SHM_FMT   = _HEAD_FMT + f'{RL_POLAR_CELLS}I' + 'fI' + 'IIi' + 'I'
+SHM_SIZE  = struct.calcsize(SHM_FMT)
 SHM_MAGIC = 0x534D3634  # 'SM64'
-SHM_VERSION = 4         # RL_STATE_VERSION en src/pc/rl_state.h
+SHM_VERSION = 5         # RL_STATE_VERSION en src/pc/rl_state.h (bump desde 4)
 
-_ENEMY_SUBFIELDS = ('type', 'active', 'pos0', 'pos1', 'pos2',
-                    'dist', 'angle', 'action')
+
+def _polar_cell_name(s: int, r: int, t: int) -> str:
+    return f'polar_s{s}_r{r}_t{t}'
+
 
 _FIELDS = [
     'magic', 'version', 'frame',
@@ -99,8 +100,13 @@ _FIELDS = [
     'numCoins', 'health', 'floorAngle',
     'flags', 'input',
     'isDead', 'starCollected', 'inLevel', 'inAir',
-    'numEnemies',
-] + [f'e{i}_{sub}' for i in range(RL_MAX_ENEMIES) for sub in _ENEMY_SUBFIELDS] + [
+] + [
+    _polar_cell_name(s, r, t)
+    for s in range(RL_POLAR_SECTORS)
+    for r in range(RL_POLAR_RINGS)
+    for t in range(RL_POLAR_TYPES)
+] + [
+    'distToNearestEnemy', 'numEnemiesInRadius',
     'framesHeld', 'publishReason', 'healthMin',
     'actionBits',
 ]
@@ -111,20 +117,27 @@ _IDX = {name: i for i, name in enumerate(_FIELDS)}
 ACTIONBITS_OFFSET = SHM_SIZE - 4
 
 # Sanity check del ABI: si esto salta, el struct C y SHM_FMT se han desincronizado.
-assert ENEMY_SIZE == 28, f'RLEnemy deberia medir 28 bytes, mide {ENEMY_SIZE}'
-assert SHM_SIZE == 560, f'RLStateShm deberia medir 560 bytes, mide {SHM_SIZE}'
+# HEAD = 92 bytes, polar = 96*4 = 384, dist+num = 4+4, tail = 4+4+4+4 = 16
+# Total esperado: 92 + 384 + 8 + 16 = 500 bytes.
+assert SHM_SIZE == 500, f'RLStateShm deberia medir 500 bytes, mide {SHM_SIZE}'
 assert len(_FIELDS) == len(struct.unpack(SHM_FMT, b'\0' * SHM_SIZE)), \
     '_FIELDS no cuadra con SHM_FMT'
 
 
-def enemy_slots(state: dict, only_active: bool = True) -> list:
-    """Devuelve los slots de enemigos como lista de dicts, ya ordenados por
-    distancia ascendente. Con only_active=True corta en numEnemies."""
-    n = state['numEnemies'] if only_active else RL_MAX_ENEMIES
-    return [
-        {sub: state[f'e{i}_{sub}'] for sub in _ENEMY_SUBFIELDS}
-        for i in range(min(n, RL_MAX_ENEMIES))
-    ]
+def polar_grid(state: dict) -> np.ndarray:
+    """Devuelve la rejilla polar como np.ndarray shape (8, 3, 4) dtype uint32.
+
+    Convencion: sector 0 = delante de Mario (rotada por faceAngle[1]);
+    anillo 0 = [0, 500) unidades, anillo 2 = [1000, 2000) unidades;
+    tipo segun ENEMY_TYPE_* de este modulo.
+    """
+    out = np.empty((RL_POLAR_SECTORS, RL_POLAR_RINGS, RL_POLAR_TYPES),
+                   dtype=np.uint32)
+    for s in range(RL_POLAR_SECTORS):
+        for r in range(RL_POLAR_RINGS):
+            for t in range(RL_POLAR_TYPES):
+                out[s, r, t] = state[_polar_cell_name(s, r, t)]
+    return out
 
 
 def read_state(buf) -> dict:

@@ -8,25 +8,30 @@ Action space - MultiDiscrete([9, 2, 2, 3]) = 108 acciones
   dim 2: atacar    - B (0/1)
   dim 3: camara    - 0 ninguna / 1 izquierda / 2 derecha
 
-Observation space - Box(96,) float32 normalizado aprox a [-1, 1]
-  Mario (16 features):
+Observation space - Dict:
+  mario                : Box(16,) float32 ~ [-10, 10]
     pos/10000 (3), vel/100 (3), forwardVel/100 (1),
     sin(yaw), cos(yaw),
     coins/100, health/0x880, isDead, starCollected, inLevel, inAir,
     frame/10000
-  Enemigos (16 slots x 5 features = 80):
-    type/6, active, min(dist/10000, 1), sin(angle), cos(angle)
+  polar_grid           : Box(8, 3, 4) uint32    (rejilla polar de enemigos)
+  dist_to_nearest_enemy: Box() float32 [0, 2000]
+  num_enemies_in_radius: Box() uint32
 """
 import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
-from gymnasium_env.envs.sm64_connection import RL_MAX_ENEMIES, SM64Connection
+from gymnasium_env.envs.sm64_connection import (
+    RL_POLAR_RADIUS_MAX,
+    RL_POLAR_RINGS,
+    RL_POLAR_SECTORS,
+    RL_POLAR_TYPES,
+    SM64Connection,
+    polar_grid,
+)
 
-MARIO_OBS_DIM   = 16
-ENEMY_FEATS     = 5
-ENEMY_OBS_DIM   = RL_MAX_ENEMIES * ENEMY_FEATS   # 80
-OBS_DIM         = MARIO_OBS_DIM + ENEMY_OBS_DIM  # 96
+MARIO_OBS_DIM = 16
 
 DEFAULT_MAX_EPISODE_STEPS = 3000   # env steps
 
@@ -37,10 +42,9 @@ def _norm_angle_s16(angle: int):
     return np.sin(rad), np.cos(rad)
 
 
-def build_obs(s: dict) -> np.ndarray:
+def _mario_vec(s: dict) -> np.ndarray:
     yaw_sin, yaw_cos = _norm_angle_s16(s['faceAngle1'])
-
-    mario = [
+    return np.asarray([
         s['pos0'] / 10000.0, s['pos1'] / 10000.0, s['pos2'] / 10000.0,
         s['vel0'] / 100.0,   s['vel1'] / 100.0,   s['vel2'] / 100.0,
         s['forwardVel'] / 100.0,
@@ -52,24 +56,27 @@ def build_obs(s: dict) -> np.ndarray:
         float(s['inLevel']),
         float(s['inAir']),
         float(s['frame']) / 10000.0,
-    ]
+    ], dtype=np.float32)
 
-    enemies = []
-    for i in range(RL_MAX_ENEMIES):
-        etype   = s[f'e{i}_type']
-        active  = s[f'e{i}_active']
-        dist    = s[f'e{i}_dist']
-        angle   = s[f'e{i}_angle']
-        a_sin, a_cos = _norm_angle_s16(angle)
-        enemies.extend([
-            etype / 6.0,
-            float(active),
-            float(min(dist / 10000.0, 1.0)),
-            a_sin,
-            a_cos,
-        ])
 
-    return np.asarray(mario + enemies, dtype=np.float32)
+def build_obs(s: dict) -> dict:
+    return {
+        'mario':                 _mario_vec(s),
+        'polar_grid':            polar_grid(s),
+        'dist_to_nearest_enemy': np.array(s['distToNearestEnemy'], dtype=np.float32),
+        'num_enemies_in_radius': np.array(s['numEnemiesInRadius'], dtype=np.uint32),
+    }
+
+
+def _empty_obs() -> dict:
+    """Observacion neutra para antes del primer reset()."""
+    return {
+        'mario':                 np.zeros(MARIO_OBS_DIM, dtype=np.float32),
+        'polar_grid':            np.zeros(
+            (RL_POLAR_SECTORS, RL_POLAR_RINGS, RL_POLAR_TYPES), dtype=np.uint32),
+        'dist_to_nearest_enemy': np.array(RL_POLAR_RADIUS_MAX, dtype=np.float32),
+        'num_enemies_in_radius': np.array(0, dtype=np.uint32),
+    }
 
 
 class SM64KillerEnv(gym.Env):
@@ -89,16 +96,32 @@ class SM64KillerEnv(gym.Env):
 
         self._prev_coins = 0
         self._steps      = 0
-        self._last_obs   = np.zeros(OBS_DIM, dtype=np.float32)
+        self._last_obs   = _empty_obs()
         self._last_info  = {}
 
         # stick x saltar x atacar x camara
         self.action_space = spaces.MultiDiscrete([9, 2, 2, 3])
         # Rango finito - SB3 avisa si es +/-inf. Dejo margen (-10, 10) porque
-        # las normalizaciones no son estrictas (pos de Mario puede salir algo).
-        self.observation_space = spaces.Box(
-            low=-10.0, high=10.0, shape=(OBS_DIM,), dtype=np.float32
-        )
+        # las normalizaciones del vector Mario no son estrictas.
+        self.observation_space = spaces.Dict({
+            'mario': spaces.Box(
+                low=-10.0, high=10.0,
+                shape=(MARIO_OBS_DIM,), dtype=np.float32,
+            ),
+            'polar_grid': spaces.Box(
+                low=0, high=np.iinfo(np.uint32).max,
+                shape=(RL_POLAR_SECTORS, RL_POLAR_RINGS, RL_POLAR_TYPES),
+                dtype=np.uint32,
+            ),
+            'dist_to_nearest_enemy': spaces.Box(
+                low=0.0, high=float(RL_POLAR_RADIUS_MAX),
+                shape=(), dtype=np.float32,
+            ),
+            'num_enemies_in_radius': spaces.Box(
+                low=0, high=np.iinfo(np.uint32).max,
+                shape=(), dtype=np.uint32,
+            ),
+        })
 
     # ------------------------------------------------------------------
 
@@ -163,13 +186,14 @@ class SM64KillerEnv(gym.Env):
 
     def _build_info(self, s: dict) -> dict:
         return {
-            'frame':         s['frame'],
-            'pos':           (s['pos0'], s['pos1'], s['pos2']),
-            'health':        s['health'],
-            'numCoins':      s['numCoins'],
-            'isDead':        bool(s['isDead']),
-            'starCollected': bool(s['starCollected']),
-            'inAir':         bool(s['inAir']),
-            'action':        hex(s['action']),
-            'numEnemies':    s['numEnemies'],
+            'frame':                 s['frame'],
+            'pos':                   (s['pos0'], s['pos1'], s['pos2']),
+            'health':                s['health'],
+            'numCoins':              s['numCoins'],
+            'isDead':                bool(s['isDead']),
+            'starCollected':         bool(s['starCollected']),
+            'inAir':                 bool(s['inAir']),
+            'action':                hex(s['action']),
+            'distToNearestEnemy':    s['distToNearestEnemy'],
+            'numEnemiesInRadius':    s['numEnemiesInRadius'],
         }
