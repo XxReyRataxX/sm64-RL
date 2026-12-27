@@ -8,7 +8,7 @@ description: >
   Use for: adding/modifying CLI args parsed in pc_main.c, exposing new C globals,
   wiring game-state data to the Java launcher, debugging make errors, patching
   level/physics/RL-related C files, and any C↔Java bridge work.
-model: claude-opus-4.6
+model: claude-opus-4-8
 tools:
   - Bash
   - Read
@@ -50,6 +50,17 @@ o el lado Python del bridge en `gymnasium_env/`), lee además:
 Está separado del fichero principal porque documenta un subsistema aparte (shm
 POSIX, semáforos, ABI, banderas derivadas) que no hace falta cargar para tareas
 normales de niveles, args CLI o build. No lo cargues si la tarea no lo toca.
+
+**Si la tarea toca agentes RL, algoritmos, la interfaz ST-77, orquestación
+entre agentes, o logging/métricas de entrenamiento**, lee también:
+
+```
+.claude/architecture-vision.md
+```
+
+Describe el objetivo final (orquestador + sub-agentes especializados con
+interfaz de algoritmo intercambiable) para que cualquier dato nuevo expuesto
+al bridge se diseñe de forma genérica, no atado a un agente concreto.
 
 ---
 

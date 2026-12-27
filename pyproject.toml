@@ -17,6 +17,8 @@ dependencies = [
   # RL: stable-baselines3 trae PyTorch como dependencia (PPO, DQN, etc.)
   "stable-baselines3>=2.3.0",
   "torch>=2.0",
+  # Metricas de entrenamiento (runner.py --algo ppo/dqn): grafos de SB3
+  "tensorboard>=2.14",
 ]
 
 [tool.ruff]
